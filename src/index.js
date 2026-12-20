@@ -1,4 +1,17 @@
-// 同步喚醒橋中繼 v10（群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21 阿魯穆指示）：
+// 同步喚醒橋中繼 v11（HTTPS 線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// 線上更新清單（修 App 預設讀中繼 /update.json 但舊版無此路由、HTTPS 永遠讀不到）：
+//   GET  /update.json 公開免鑰匙，回已發布清單（DO storage "update_manifest"，
+//        Cache-Control: no-store）；還沒發布回 404 JSON
+//        {ok:false,error:"no_update_manifest"}，App 收到會自動退回 Drive 共用夾軌道。
+//   POST /update.json 帶任一已設分碼鑰匙才能發布（?secret=<自己的鑰匙> 或
+//        X-Alumi-Secret 標頭，發布者身份由鑰匙判定 authCode、不能冒充）；
+//        驗 format=alumi-update/1、package、version_code 正整數且嚴格大於
+//        已發布版（同版/降版 409，不覆寫）、sha256 64 位十六進位、
+//        size_bytes 合理（>0 且 ≤200MB）、apk_url 空或 HTTPS、apk_name 安全檔名；
+//        只存正規化後已知欄位，額外欄位丟棄。發布工具 publish_update.py
+//        會先同步 Drive APK＋update.json 並核對 sha，最後才 POST 這裡，
+//        避免清單先到、APK 還沒到讓 App 下載失敗。
+// v10 基礎（群組雙向通話，2026-12-21 阿魯穆指示）：
 // 群通：code=GROUP-ALL 同 session 為群房，手機＋里穆/哥哥/小黑同房雙向講話：
 //   手機加入廣播 alumi_duplex 邀請 code=GROUP-ALL（所有 AI 可見，duplex_last
 //   保存供晚到者 /wake 取）；每個 AI 用自己鑰匙 role=ai&code=GROUP-ALL 加入，
@@ -372,6 +385,84 @@ export class WakeRoom {
       return Response.json({ me: authCode, codes: configured,
         group: "GROUP-ALL" });
     }
+    // 線上更新清單：GET 公開讀、POST 帶任一已設分碼鑰匙發布（外層驗證）。
+    // 清單存 DO storage，強一致：發布成功後 App 下一次檢查就讀得到新版。
+    if (url.pathname === "/update.json") {
+      if (req.method === "GET") {
+        const rec = await this.ctx.storage.get("update_manifest");
+        if (!rec || !rec.manifest)
+          return Response.json({ ok: false, error: "no_update_manifest" },
+            { status: 404, headers: { "Cache-Control": "no-store" } });
+        return Response.json(rec.manifest,
+          { headers: { "Cache-Control": "no-store" } });
+      }
+      if (req.method !== "POST")
+        return Response.json({ ok: false, error: "method_not_allowed" },
+          { status: 405 });
+      const text = await req.text();
+      if (text.length > 16384)
+        return Response.json({ ok: false, error: "manifest_too_large" },
+          { status: 413 });
+      let data;
+      try { data = JSON.parse(text); }
+      catch {
+        return Response.json({ ok: false, error: "bad_json" },
+          { status: 400 });
+      }
+      const bad = (error) => Response.json({ ok: false, error },
+        { status: 400 });
+      if (!data || typeof data !== "object" || Array.isArray(data))
+        return bad("bad_manifest");
+      if (data.format !== "alumi-update/1") return bad("bad_format");
+      if (data.package !== "tw.alumi.voicecall") return bad("bad_package");
+      if (!Number.isInteger(data.version_code) || data.version_code <= 0)
+        return bad("bad_version_code");
+      if (typeof data.version_name !== "string"
+          || !data.version_name.trim() || data.version_name.length > 64)
+        return bad("bad_version_name");
+      const sha256 = typeof data.sha256 === "string"
+        ? data.sha256.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{64}$/.test(sha256)) return bad("bad_sha256");
+      if (!Number.isInteger(data.size_bytes) || data.size_bytes <= 0
+          || data.size_bytes > 200 * 1024 * 1024)
+        return bad("bad_size_bytes");
+      const apkName = typeof data.apk_name === "string" && data.apk_name
+        ? data.apk_name : "sister-voice-app.apk";
+      if (!/^[A-Za-z0-9._-]+\.apk$/.test(apkName) || apkName.includes(".."))
+        return bad("bad_apk_name");
+      const apkUrl = typeof data.apk_url === "string"
+        ? data.apk_url.trim() : "";
+      if (apkUrl && (!apkUrl.startsWith("https://")
+          || apkUrl.length <= 12 || apkUrl.includes(" ")))
+        return bad("bad_apk_url");
+      const notes = typeof data.notes === "string" ? data.notes : "";
+      if (notes.length > 2000) return bad("notes_too_long");
+      const manifest = {
+        format: "alumi-update/1",
+        package: "tw.alumi.voicecall",
+        version_code: data.version_code,
+        version_name: data.version_name.trim(),
+        apk_name: apkName,
+        apk_url: apkUrl,
+        sha256,
+        size_bytes: data.size_bytes,
+        notes,
+        mandatory: data.mandatory === true,
+      };
+      const cur = await this.ctx.storage.get("update_manifest");
+      if (cur && cur.manifest
+          && manifest.version_code <= cur.manifest.version_code)
+        return Response.json({ ok: false,
+          error: "version_code_not_increasing",
+          current_version_code: cur.manifest.version_code,
+          version_code: manifest.version_code }, { status: 409 });
+      const rec = { manifest, published_by: authCode,
+        published_at: Date.now() };
+      await this.ctx.storage.put("update_manifest", rec);
+      return Response.json({ ok: true, version_code: manifest.version_code,
+        version_name: manifest.version_name, published_by: authCode,
+        published_at: rec.published_at });
+    }
     if (req.method === "GET" && url.pathname === "/queue/list")
       return Response.json({ queues: (await listPkg("queue"))
         .filter(q => this.visible(q.code, authCode)) });
@@ -509,10 +600,11 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/decline","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/decline","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
+      (url.pathname === "/update.json" && req.method === "POST") ||
       (url.pathname === "/duplex" && url.searchParams.get("role") === "ai") ||
       (url.pathname === "/wake" && req.method === "GET") ||
       (url.pathname === "/ack" && req.method === "POST") ||
@@ -521,7 +613,10 @@ export default {
       (url.pathname === "/reply" && req.method === "POST");
     let authCode = "", configuredCodes = [];
     if (needSecret) {
-      const secret = url.searchParams.get("secret") || "";
+      // 鑰匙照舊可放 ?secret=；發布清單工具改放 X-Alumi-Secret 標頭，
+      // 避免鑰匙進 URL 被記錄。兩種都只比對已設分碼鑰匙。
+      const secret = req.headers.get("X-Alumi-Secret")
+        || url.searchParams.get("secret") || "";
       // 每碼一把鑰匙：WAKE_SECRET=CLAUDE-3、WAKE_SECRET_<碼>=該碼
       const keys = { "CLAUDE-3": env.WAKE_SECRET };
       for (const k of Object.keys(env))
@@ -537,6 +632,7 @@ export default {
     const headers = new Headers(req.headers);
     headers.delete("X-Alumi-Auth-Code"); // 外部偽造的標頭一律丟掉
     headers.delete("X-Alumi-Codes");
+    headers.delete("X-Alumi-Secret"); // 鑰匙不往 DO 傳、不落任何記錄
     if (authCode) headers.set("X-Alumi-Auth-Code", authCode);
     if (configuredCodes.length)
       headers.set("X-Alumi-Codes", configuredCodes.join(","));
