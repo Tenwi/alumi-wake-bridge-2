@@ -1,4 +1,17 @@
-// 同步喚醒橋中繼 v7（即時雙向 /duplex＋v6分碼分流，2026-12-20 里穆也要中繼、阿魯穆指示）：
+// 同步喚醒橋中繼 v8（AI互打 /call＋/codes＋v7雙向＋v6分碼，2026-12-21 阿魯穆指示）：
+// AI互打：里穆/哥哥/小黑三人互打，送包指定打給誰、進對方佇列叫醒對方：
+//   POST /call?to=<對方專用碼>&name=<call.zip>&secret=<自己的鑰匙>  body=zip包
+//   寄件人 from 由中繼依鑰匙判定（authCode），參數/標頭寫的 from 一律不信、不能冒充；
+//   包存進對方佇列（code=to），喚醒訊號 type=alumi_call 只推給對方；
+//   對方用既有 /wake 長輪詢或巡查 /queue/list 看到（meta 帶 from/to），
+//   GET /queue?name= 下載、DELETE 取走；回打同法 POST /call?to=<原寄件人>。
+//   第三人 list 看不到、GET/DELETE 404、喚醒不推＝不能互聽；寄件人自己也看不到
+//   已送出的包（to=自己或 GROUP-ALL 群通除外，群通是明示全員可見）。
+//   to 沒設鑰匙的碼回 409（對方還沒接入，不假裝送達）；錯鑰匙 401。
+//   GET /codes?secret=<自己的鑰匙> 只回哪些專用碼已設鑰匙（不回鑰匙值），
+//   用來確認哥哥 WAKE_SECRET_ALUMI_BRO 有沒有設。
+// 客戶端一律帶瀏覽器 User-Agent，否則 Cloudflare 回 403 error 1010（第125節）。
+// v7 基礎（即時雙向 /duplex＋v6分碼分流，2026-12-20 里穆也要中繼、阿魯穆指示）：
 // 每個 AI 一把自己的鑰匙、只看得到自己專用碼的佇列，真分開：
 //   WAKE_SECRET          ＝ CLAUDE-3（小黑）鑰匙（舊鑰匙相容，範圍縮到自己）
 //   WAKE_SECRET_LIMU     ＝ 里穆鑰匙
@@ -40,6 +53,19 @@ export class WakeRoom {
     return !code ? authCode === "CLAUDE-3"
       : code === authCode || code === "GROUP-ALL";
   }
+  // 喚醒逐碼保存：互打/別人的佇列不蓋掉自己還沒讀的喚醒
+  async putLast(data) {
+    await this.ctx.storage.put("last", data);
+    await this.ctx.storage.put("last:" + (data.code || "CLAUDE-3"), data);
+  }
+  async newestFor(authCode) {
+    const cands = [await this.ctx.storage.get("last"),
+      await this.ctx.storage.get("last:" + authCode),
+      await this.ctx.storage.get("last:GROUP-ALL"),
+      await this.ctx.storage.get("duplex_last")];
+    return cands.filter((d) => d && this.visible(d.code, authCode))
+      .sort((a, b) => b.received_at - a.received_at)[0] || null;
+  }
   broadcast(data) {
     const msg = JSON.stringify(data);
     for (const ws of this.ctx.getWebSockets()) {
@@ -63,7 +89,7 @@ export class WakeRoom {
       if (data.type !== "alumi_wake")
         return new Response("bad type", { status: 400 });
       data.received_at = Date.now();
-      await this.ctx.storage.put("last", data);
+      await this.putLast(data);
       this.broadcast(data);
       return Response.json({ ok: true, received_at: data.received_at });
     }
@@ -111,19 +137,15 @@ export class WakeRoom {
         return new Response("expected websocket", { status: 426 });
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1], [authCode]); // hibernation API＋分碼標籤
-      const last = await this.ctx.storage.get("last");
-      if (last && this.visible(last.code, authCode))
-        pair[1].send(JSON.stringify(last));
+      const last = await this.newestFor(authCode);
+      if (last) pair[1].send(JSON.stringify(last));
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
     if (req.method === "GET" && url.pathname === "/wake") {
       const since = Number(url.searchParams.get("since") || 0);
       const wait = Math.min(25, Math.max(0,
         Number(url.searchParams.get("wait") || 0)));
-      const last = await this.ctx.storage.get("last");
-      const invite = await this.ctx.storage.get("duplex_last");
-      const newest = [last, invite].filter((d) => d && this.visible(d.code, authCode))
-        .sort((a, b) => b.received_at - a.received_at)[0] || null;
+      const newest = await this.newestFor(authCode);
       if (newest && newest.received_at > since) return Response.json(newest);
       if (!wait) return Response.json(newest || {});
       const data = await new Promise((resolve) => {
@@ -140,13 +162,14 @@ export class WakeRoom {
     // ---- 46版佇列直傳/回覆直收（分塊儲存）----
     const CHUNK = 90 * 1024, MAXB = 8 * 1024 * 1024, TTL = 7 * 24 * 3600 * 1000;
     const safeName = (n) => /^[A-Za-z0-9._\-\u4e00-\u9fff]+\.zip$/.test(n || "") && !n.includes("..");
-    const putPkg = async (kind, name, hash, buf, code) => {
+    const putPkg = async (kind, name, hash, buf, code, extra) => {
       const chunks = Math.ceil(buf.byteLength / CHUNK);
       for (let i = 0; i < chunks; i++)
         await this.ctx.storage.put(kind + ":" + name + ":" + i,
           buf.slice(i * CHUNK, (i + 1) * CHUNK));
       await this.ctx.storage.put(kind + "meta:" + name,
-        { name, hash, code: code || "", size: buf.byteLength, chunks, at: Date.now() });
+        { name, hash, code: code || "", size: buf.byteLength, chunks,
+          at: Date.now(), ...(extra || {}) });
     };
     const getPkg = async (kind, name) => {
       const meta = await this.ctx.storage.get(kind + "meta:" + name);
@@ -181,9 +204,41 @@ export class WakeRoom {
       await putPkg("queue", name, hash, buf, code);
       const data = { type: "alumi_wake", queue: name, via: "relay",
         code, serial_hash: hash, received_at: Date.now() };
-      await this.ctx.storage.put("last", data);
+      await this.putLast(data);
       this.broadcast(data);
       return Response.json({ ok: true, name, size: buf.byteLength });
+    }
+    // AI互打：POST /call?to=<對方碼>&name=<call.zip>&secret=<自己的鑰匙>
+    // from=authCode（外層依鑰匙判定），不信任何參數/標頭自稱的寄件人。
+    if (req.method === "POST" && url.pathname === "/call") {
+      const name = url.searchParams.get("name") || "";
+      const to = (url.searchParams.get("to") || "")
+        .toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 32);
+      if (!safeName(name) || !to)
+        return new Response("bad name/to", { status: 400 });
+      const configured = (req.headers.get("X-Alumi-Codes") || "")
+        .split(",").filter(Boolean);
+      if (to !== "GROUP-ALL" && !configured.includes(to))
+        return Response.json({ ok: false, error: "no_key_for_code", to,
+          codes: configured }, { status: 409 });
+      const buf = await req.arrayBuffer();
+      if (!buf.byteLength || buf.byteLength > MAXB)
+        return new Response("bad size", { status: 413 });
+      await putPkg("queue", name, "", buf, to,
+        { from: authCode, to, kind: "ai_call" });
+      const data = { type: "alumi_call", queue: name, via: "relay",
+        code: to, from: authCode, to, received_at: Date.now() };
+      await this.putLast(data);
+      this.broadcast(data); // visible() 只推給 to（群通全員）
+      return Response.json({ ok: true, name, from: authCode, to,
+        size: buf.byteLength });
+    }
+    // 哪些專用碼已設鑰匙（只回碼名、不回值）：確認哥哥鑰匙有沒有設
+    if (req.method === "GET" && url.pathname === "/codes") {
+      const configured = (req.headers.get("X-Alumi-Codes") || "")
+        .split(",").filter(Boolean);
+      return Response.json({ me: authCode, codes: configured,
+        group: "GROUP-ALL" });
     }
     if (req.method === "GET" && url.pathname === "/queue/list")
       return Response.json({ queues: (await listPkg("queue"))
@@ -285,16 +340,17 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/duplex","/ack","/queue","/queue/list","/reply","/reply/list"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
+      url.pathname === "/call" || url.pathname === "/codes" ||
       (url.pathname === "/duplex" && url.searchParams.get("role") === "ai") ||
       (url.pathname === "/wake" && req.method === "GET") ||
       (url.pathname === "/ack" && req.method === "POST") ||
       url.pathname === "/queue/list" ||
       (url.pathname === "/queue" && req.method !== "POST") ||
       (url.pathname === "/reply" && req.method === "POST");
-    let authCode = "";
+    let authCode = "", configuredCodes = [];
     if (needSecret) {
       const secret = url.searchParams.get("secret") || "";
       // 每碼一把鑰匙：WAKE_SECRET=CLAUDE-3、WAKE_SECRET_<碼>=該碼
@@ -302,6 +358,8 @@ export default {
       for (const k of Object.keys(env))
         if (k.startsWith("WAKE_SECRET_") && env[k])
           keys[k.slice(12).replace(/_/g, "-")] = env[k];
+      configuredCodes = Object.entries(keys)
+        .filter(([, key]) => !!key).map(([code]) => code);
       for (const [code, key] of Object.entries(keys))
         if (key && secret === key) authCode = code;
       if (!authCode) return new Response("unauthorized", { status: 401 });
@@ -309,7 +367,10 @@ export default {
     const id = env.WAKE_ROOM.idFromName("main");
     const headers = new Headers(req.headers);
     headers.delete("X-Alumi-Auth-Code"); // 外部偽造的標頭一律丟掉
+    headers.delete("X-Alumi-Codes");
     if (authCode) headers.set("X-Alumi-Auth-Code", authCode);
+    if (configuredCodes.length)
+      headers.set("X-Alumi-Codes", configuredCodes.join(","));
     return env.WAKE_ROOM.get(id).fetch(new Request(req, { headers }));
   }
 };
