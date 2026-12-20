@@ -1,4 +1,12 @@
-// 同步喚醒橋中繼 v8（AI互打 /call＋/codes＋v7雙向＋v6分碼，2026-12-21 阿魯穆指示）：
+// 同步喚醒橋中繼 v9（雙向來電不用預選＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21 阿魯穆指示）：
+// 雙向來電：AI 先進線打手機，不用使用者預先選誰會打來：
+//   AI 連 /duplex?role=ai&code=<自己的碼>&session=<隨機>&serial_hash=<手機雜湊>&secret=<自己的鑰匙>
+//   中繼存來電邀請（90 秒有效）並喚醒手機長輪詢：
+//   GET  /duplex/invite?serial_hash=<手機雜湊>&since=<ms>&wait=25（App 背景守望，任何專用碼都收）
+//   手機自己響鈴顯示是誰打來，使用者按接聽才連 /duplex?role=phone 同 session
+//   （免接聽授權開時自動接）；拒絕 POST /duplex/decline?serial_hash=&session=
+//   通知 AI 並清除邀請。AI 掛斷/逾時邀請自動失效，不響舊來電。
+// v8 基礎（AI互打 /call＋/codes，2026-12-21）：
 // AI互打：里穆/哥哥/小黑三人互打，送包指定打給誰、進對方佇列叫醒對方：
 //   POST /call?to=<對方專用碼>&name=<call.zip>&secret=<自己的鑰匙>  body=zip包
 //   寄件人 from 由中繼依鑰匙判定（authCode），參數/標頭寫的 from 一律不信、不能冒充；
@@ -44,6 +52,7 @@ export class WakeRoom {
     this.env = env;
     this.waiters = new Set();
     this.ackWaiters = new Map(); // session -> Set<resolve>，首聲 ack 長輪詢
+    this.phoneWaiters = new Set(); // 手機雙向來電長輪詢 {hash, resolve}
     // 心跳自動回應，不喚醒休眠中的 DO、不計費
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair("ping", "pong"));
@@ -78,6 +87,30 @@ export class WakeRoom {
       if (!this.visible(data.code, w.code)) continue;
       this.waiters.delete(w); w.resolve(data);
     }
+  }
+  // 雙向來電邀請：AI 先進線，手機長輪詢收到自己響（不用預選誰打來）
+  duplexPeerPresent(code, session, role) {
+    return this.ctx.getWebSockets().some((w) => {
+      const t = this.ctx.getTags(w);
+      return t[0] === "duplex" && t[1] === role && t[2] === code && t[3] === session;
+    });
+  }
+  async putDuplexInvite(invite) {
+    await this.ctx.storage.put("duplex_incoming:" + invite.serial_hash, invite);
+    for (const w of [...this.phoneWaiters]) {
+      if (w.hash !== invite.serial_hash) continue;
+      this.phoneWaiters.delete(w); w.resolve(invite);
+    }
+  }
+  async getDuplexInvite(hash) {
+    const inv = await this.ctx.storage.get("duplex_incoming:" + hash);
+    if (!inv) return null;
+    if (inv.expires_at < Date.now()
+        || !this.duplexPeerPresent(inv.code, inv.session, "ai")) {
+      await this.ctx.storage.delete("duplex_incoming:" + hash);
+      return null;
+    }
+    return inv;
   }
   async fetch(req) {
     const authCode = req.headers.get("X-Alumi-Auth-Code") || "CLAUDE-3";
@@ -124,13 +157,62 @@ export class WakeRoom {
       for (const peer of peers)
         try { peer.send(JSON.stringify({ type: "duplex_peer_joined", role })); } catch {}
       if (role === "phone") {
-        // 邀請喚醒對應 AI：長輪詢 /wake 與 /ws 都收得到，AI 帶自己鑰匙加入同 session
-        const invite = { type: "alumi_duplex", code, session,
-          serial_hash: serialHash, received_at: Date.now() };
-        await this.ctx.storage.put("duplex_last", invite);
-        this.broadcast(invite);
+        // 手機接聽/撥打都清掉同 session 來電邀請，避免響舊來電
+        const pending = await this.ctx.storage.get("duplex_incoming:" + serialHash);
+        if (pending && pending.session === session)
+          await this.ctx.storage.delete("duplex_incoming:" + serialHash);
+        if (!peers.length) {
+          // 手機先撥：邀請喚醒對應 AI，AI 帶自己鑰匙加入同 session
+          const invite = { type: "alumi_duplex", code, session,
+            serial_hash: serialHash, received_at: Date.now() };
+          await this.ctx.storage.put("duplex_last", invite);
+          this.broadcast(invite);
+        }
+      } else if (/^[0-9a-f]{16}$/.test(serialHash) && !peers.length) {
+        // AI 先進線打手機：存來電邀請＋喚醒手機長輪詢，手機自己響不用預選
+        const now = Date.now();
+        await this.putDuplexInvite({ type: "alumi_duplex_incoming",
+          code: authCode, session, serial_hash: serialHash,
+          received_at: now, expires_at: now + 90000 });
       }
       return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+    // 手機雙向來電長輪詢：任何專用碼打來都收（不用預選），since 防重響同一通
+    if (req.method === "GET" && url.pathname === "/duplex/invite") {
+      const hash = url.searchParams.get("serial_hash") || "";
+      if (!/^[0-9a-f]{16}$/.test(hash))
+        return new Response("bad serial_hash", { status: 400 });
+      const since = Number(url.searchParams.get("since") || 0);
+      const wait = Math.min(25, Math.max(0,
+        Number(url.searchParams.get("wait") || 0)));
+      const cur = await this.getDuplexInvite(hash);
+      if (cur && cur.received_at > since) return Response.json(cur);
+      if (!wait) return Response.json({});
+      const data = await new Promise((resolve) => {
+        const waiter = { hash, resolve: (d) => {
+          clearTimeout(timer); resolve(d); } };
+        const timer = setTimeout(() => {
+          this.phoneWaiters.delete(waiter); resolve(null);
+        }, wait * 1000);
+        this.phoneWaiters.add(waiter);
+      });
+      return Response.json(data && data.received_at > since ? data : {});
+    }
+    // 手機拒絕雙向來電：清邀請＋通知 AI 對方已拒絕
+    if (req.method === "POST" && url.pathname === "/duplex/decline") {
+      const hash = url.searchParams.get("serial_hash") || "";
+      const session = (url.searchParams.get("session") || "")
+        .replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+      const inv = await this.ctx.storage.get("duplex_incoming:" + hash);
+      if (inv && inv.session === session) {
+        await this.ctx.storage.delete("duplex_incoming:" + hash);
+        for (const peer of this.ctx.getWebSockets()) {
+          const t = this.ctx.getTags(peer);
+          if (t[0] === "duplex" && t[1] === "ai" && t[3] === session)
+            try { peer.send(JSON.stringify({ type: "duplex_declined" })); } catch {}
+        }
+      }
+      return Response.json({ ok: true });
     }
     if (req.method === "GET" && url.pathname === "/ws") {
       if (req.headers.get("Upgrade") !== "websocket")
@@ -332,6 +414,11 @@ export class WakeRoom {
         if (t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session)
           try { peer.send(JSON.stringify({ type: "duplex_peer_left", role })); } catch {}
       }
+      if (role === "ai") { // AI 掛斷：清掉還沒接的來電邀請
+        const all = await this.ctx.storage.list({ prefix: "duplex_incoming:" });
+        for (const [k, v] of all)
+          if (v && v.session === session) await this.ctx.storage.delete(k);
+      }
     }
     try { ws.close(); } catch {}
   }
@@ -340,7 +427,7 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/duplex","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/decline","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
