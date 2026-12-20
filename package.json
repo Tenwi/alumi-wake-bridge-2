@@ -1,0 +1,18 @@
+{
+  "name": "alumi-wake-bridge-2",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "cloudflare": {
+    "bindings": {
+      "WAKE_SECRET": {
+        "description": "自訂一串密碼（自己想一串，不要用範例值）。AI 查喚醒訊號時要用，部署後把密碼告訴你的 AI。"
+      },
+      "WAKE_KV": {
+        "description": "喚醒訊號暫存區，一鍵部署會自動建立，不用改。"
+      }
+    }
+  },
+  "type": "module"
+}
