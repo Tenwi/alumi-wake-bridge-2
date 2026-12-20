@@ -1,4 +1,18 @@
-// 同步喚醒橋中繼 v9（雙向來電不用預選＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21 阿魯穆指示）：
+// 同步喚醒橋中繼 v10（群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21 阿魯穆指示）：
+// 群通：code=GROUP-ALL 同 session 為群房，手機＋里穆/哥哥/小黑同房雙向講話：
+//   手機加入廣播 alumi_duplex 邀請 code=GROUP-ALL（所有 AI 可見，duplex_last
+//   保存供晚到者 /wake 取）；每個 AI 用自己鑰匙 role=ai&code=GROUP-ALL 加入，
+//   身份 member 由鑰匙判定（authCode）不可冒充，tags 第 5 欄存 member
+//   （手機 member=PHONE）。轉發：手機幀→所有 AI；AI 幀→手機＋其他 AI；
+//   不回送寄件人。群房二進位幀包裝寄件人：
+//   [1 byte sender code 長度 N][N bytes ascii sender code][原 12B 頭+ADPCM]；
+//   文字 JSON 控制訊息注入 "from":member 後轉發（非 JSON 原樣）。
+//   duplex_ready 帶 member＋members（現房成員清單，含自己）；
+//   duplex_peer_joined/left 帶 role+member。
+//   AI 先進群房帶 serial_hash 且手機未在：存來電邀請 code=GROUP-ALL、
+//   from=authCode（手機響顯示群通/誰發起，第一位發起者為準）；
+//   手機加入清邀請；decline 通知房內所有 AI。1 對 1 接口/轉發全相容 v9。
+// v9 基礎（雙向來電不用預選，2026-12-21）：
 // 雙向來電：AI 先進線打手機，不用使用者預先選誰會打來：
 //   AI 連 /duplex?role=ai&code=<自己的碼>&session=<隨機>&serial_hash=<手機雜湊>&secret=<自己的鑰匙>
 //   中繼存來電邀請（90 秒有效）並喚醒手機長輪詢：
@@ -95,6 +109,21 @@ export class WakeRoom {
       return t[0] === "duplex" && t[1] === role && t[2] === code && t[3] === session;
     });
   }
+  // 同房（同 code+session）所有雙向線；member 在 tags 第 5 欄
+  // （舊線無第 5 欄時以 role 推：phone=PHONE、ai=code，部署切換相容）
+  roomSockets(code, session) {
+    return this.ctx.getWebSockets().filter((w) => {
+      const t = this.ctx.getTags(w);
+      return t[0] === "duplex" && t[2] === code && t[3] === session;
+    });
+  }
+  memberOf(tags) {
+    return tags[4] || (tags[1] === "phone" ? "PHONE" : tags[2]);
+  }
+  membersOf(code, session) {
+    return this.roomSockets(code, session)
+      .map((w) => this.memberOf(this.ctx.getTags(w)));
+  }
   async putDuplexInvite(invite) {
     await this.ctx.storage.put("duplex_incoming:" + invite.serial_hash, invite);
     for (const w of [...this.phoneWaiters]) {
@@ -146,34 +175,52 @@ export class WakeRoom {
       const serialHash = url.searchParams.get("serial_hash") || "";
       if (role === "phone" && !/^[0-9a-f]{16}$/.test(serialHash))
         return new Response("bad serial_hash", { status: 400 });
-      const peers = this.ctx.getWebSockets().filter((w) => {
+      const group = code === "GROUP-ALL";
+      // 身份由鑰匙判定（authCode），參數自稱的 member/from 一律不信、不能冒充
+      const member = role === "phone" ? "PHONE" : authCode;
+      const roomBefore = this.roomSockets(code, session);
+      const peers = roomBefore.filter((w) => {
         const t = this.ctx.getTags(w);
-        return t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session;
+        return group || t[1] !== role; // 群房通知全房；1對1 只通知對方 role
       });
+      const phonePresent = roomBefore.some(
+        (w) => this.ctx.getTags(w)[1] === "phone");
       const pair = new WebSocketPair();
-      this.ctx.acceptWebSocket(pair[1], ["duplex", role, code, session]);
+      this.ctx.acceptWebSocket(pair[1], ["duplex", role, code, session, member]);
       pair[1].send(JSON.stringify({ type: "duplex_ready", role, code, session,
+        member, members: this.membersOf(code, session),
         peer_present: peers.length > 0 }));
       for (const peer of peers)
-        try { peer.send(JSON.stringify({ type: "duplex_peer_joined", role })); } catch {}
+        try { peer.send(JSON.stringify(
+          { type: "duplex_peer_joined", role, member })); } catch {}
       if (role === "phone") {
         // 手機接聽/撥打都清掉同 session 來電邀請，避免響舊來電
         const pending = await this.ctx.storage.get("duplex_incoming:" + serialHash);
         if (pending && pending.session === session)
           await this.ctx.storage.delete("duplex_incoming:" + serialHash);
-        if (!peers.length) {
-          // 手機先撥：邀請喚醒對應 AI，AI 帶自己鑰匙加入同 session
+        if (group || !peers.length) {
+          // 手機先撥：邀請喚醒對應 AI，AI 帶自己鑰匙加入同 session。
+          // 群房每次手機加入都廣播 code=GROUP-ALL（所有 AI 可見），
+          // duplex_last 保存供晚到者 /wake 取，不因已有 AI 在房就漏邀其他人。
           const invite = { type: "alumi_duplex", code, session,
             serial_hash: serialHash, received_at: Date.now() };
           await this.ctx.storage.put("duplex_last", invite);
           this.broadcast(invite);
         }
-      } else if (/^[0-9a-f]{16}$/.test(serialHash) && !peers.length) {
-        // AI 先進線打手機：存來電邀請＋喚醒手機長輪詢，手機自己響不用預選
-        const now = Date.now();
-        await this.putDuplexInvite({ type: "alumi_duplex_incoming",
-          code: authCode, session, serial_hash: serialHash,
-          received_at: now, expires_at: now + 90000 });
+      } else if (/^[0-9a-f]{16}$/.test(serialHash) && !phonePresent) {
+        // AI 先進線打手機：存來電邀請＋喚醒手機長輪詢，手機自己響不用預選。
+        // 群房邀請 code=GROUP-ALL、from=發起者（第一位進房的 AI 為準，
+        // 後到 AI 不覆寫發起人）；1對1 維持 code=authCode。
+        const existing = await this.ctx.storage.get(
+          "duplex_incoming:" + serialHash);
+        if (!existing || existing.session !== session
+            || existing.expires_at < Date.now()) {
+          const now = Date.now();
+          await this.putDuplexInvite({ type: "alumi_duplex_incoming",
+            code: group ? "GROUP-ALL" : authCode, from: authCode,
+            session, serial_hash: serialHash,
+            received_at: now, expires_at: now + 90000 });
+        }
       }
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
@@ -206,10 +253,13 @@ export class WakeRoom {
       const inv = await this.ctx.storage.get("duplex_incoming:" + hash);
       if (inv && inv.session === session) {
         await this.ctx.storage.delete("duplex_incoming:" + hash);
+        // 通知房內所有 AI（群房全員、1對1 即對方那位）
         for (const peer of this.ctx.getWebSockets()) {
           const t = this.ctx.getTags(peer);
-          if (t[0] === "duplex" && t[1] === "ai" && t[3] === session)
-            try { peer.send(JSON.stringify({ type: "duplex_declined" })); } catch {}
+          if (t[0] === "duplex" && t[1] === "ai" && t[3] === session
+              && t[2] === inv.code)
+            try { peer.send(JSON.stringify({ type: "duplex_declined",
+              code: inv.code, from: inv.from || inv.code })); } catch {}
         }
       }
       return Response.json({ ok: true });
@@ -396,11 +446,36 @@ export class WakeRoom {
     const tags = this.ctx.getTags ? this.ctx.getTags(ws) : [];
     if (tags[0] !== "duplex") return; /* ping 已由 auto-response 處理 */
     const [, role, code, session] = tags;
+    const member = this.memberOf(tags);
+    const group = code === "GROUP-ALL";
+    let out = message;
+    if (group && typeof message !== "string") {
+      // 群房二進位包裝寄件人：[N][ascii sender][原 12B 頭+ADPCM]
+      const inner = new Uint8Array(message);
+      const sender = new TextEncoder().encode(member);
+      out = new Uint8Array(1 + sender.length + inner.length);
+      out[0] = sender.length;
+      out.set(sender, 1);
+      out.set(inner, 1 + sender.length);
+      out = out.buffer;
+    } else if (group && typeof message === "string") {
+      // 群房文字 JSON 注入 from（覆寫自稱值）；非 JSON 原樣轉發
+      try {
+        const obj = JSON.parse(message);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          obj.from = member;
+          out = JSON.stringify(obj);
+        }
+      } catch {}
+    }
     for (const peer of this.ctx.getWebSockets()) {
-      if (peer === ws) continue;
+      if (peer === ws) continue; // 不回送寄件人
       const t = this.ctx.getTags(peer);
-      if (t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session) {
-        try { peer.send(message); } catch {}
+      // 群房：手機→所有 AI、AI→手機＋其他 AI（同房全員除寄件人）；
+      // 1對1：維持原對方 role 轉發、訊息不包裝不注入。
+      if (t[0] === "duplex" && t[2] === code && t[3] === session
+          && (group || t[1] !== role)) {
+        try { peer.send(out); } catch {}
       }
     }
   }
@@ -408,13 +483,20 @@ export class WakeRoom {
     const tags = this.ctx.getTags ? this.ctx.getTags(ws) : [];
     if (tags[0] === "duplex") {
       const [, role, code, session] = tags;
+      const member = this.memberOf(tags);
+      const group = code === "GROUP-ALL";
+      let aiRemains = false;
       for (const peer of this.ctx.getWebSockets()) {
         if (peer === ws) continue;
         const t = this.ctx.getTags(peer);
-        if (t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session)
-          try { peer.send(JSON.stringify({ type: "duplex_peer_left", role })); } catch {}
+        if (t[0] !== "duplex" || t[2] !== code || t[3] !== session) continue;
+        if (t[1] === "ai") aiRemains = true;
+        if (group || t[1] !== role)
+          try { peer.send(JSON.stringify(
+            { type: "duplex_peer_left", role, member })); } catch {}
       }
-      if (role === "ai") { // AI 掛斷：清掉還沒接的來電邀請
+      if (role === "ai" && !aiRemains) {
+        // 最後一位 AI 掛斷才清還沒接的來電邀請（群房其他 AI 還在不清除）
         const all = await this.ctx.storage.list({ prefix: "duplex_incoming:" });
         for (const [k, v] of all)
           if (v && v.session === session) await this.ctx.storage.delete(k);
