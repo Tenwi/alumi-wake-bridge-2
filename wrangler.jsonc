@@ -1,9 +1,15 @@
 {
-  // 一鍵部署時 Cloudflare 讀這份設定，自動建立並綁定 KV，不用手動設定。
-  "name": "alumi-wake-bridge-2",
+  // 一鍵部署時 Cloudflare 讀這份設定，自動建立 Durable Object，不用手動設定。
+  // v2 用 DO 取代 KV：強一致＋WebSocket 休眠推播，消除 KV 最長 60 秒傳播延遲。
+  "name": "alumi-wake-bridge",
   "main": "src/index.js",
   "compatibility_date": "2026-12-20",
-  "kv_namespaces": [
-    { "binding": "WAKE_KV", "id": "35b35a1f35a24ab59cd9ebecb240d5c7" }
+  "durable_objects": {
+    "bindings": [
+      { "name": "WAKE_ROOM", "class_name": "WakeRoom" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["WakeRoom"] }
   ]
 }
