@@ -1,4 +1,4 @@
-// 同步喚醒橋中繼 v6（50版分碼分流，2026-12-20 里穆也要中繼、阿魯穆指示）：
+// 同步喚醒橋中繼 v7（即時雙向 /duplex＋v6分碼分流，2026-12-20 里穆也要中繼、阿魯穆指示）：
 // 每個 AI 一把自己的鑰匙、只看得到自己專用碼的佇列，真分開：
 //   WAKE_SECRET          ＝ CLAUDE-3（小黑）鑰匙（舊鑰匙相容，範圍縮到自己）
 //   WAKE_SECRET_LIMU     ＝ 里穆鑰匙
@@ -44,6 +44,7 @@ export class WakeRoom {
     const msg = JSON.stringify(data);
     for (const ws of this.ctx.getWebSockets()) {
       const tags = this.ctx.getTags ? this.ctx.getTags(ws) : [];
+      if (tags[0] === "duplex") continue; // 雙向音訊線不收喚醒 JSON
       if (!this.visible(data.code, tags[0] || "CLAUDE-3")) continue;
       try { ws.send(msg); } catch {}
     }
@@ -66,6 +67,45 @@ export class WakeRoom {
       this.broadcast(data);
       return Response.json({ ok: true, received_at: data.received_at });
     }
+    // 即時雙向：GET /duplex?role=phone|ai&code=<專用碼>&session=<id>
+    //   phone 帶 serial_hash、ai 帶 secret（外層驗證後以標頭傳入 authCode）。
+    //   二進位音訊幀（20ms ADPCM 160B＋8B頭）原樣轉給同 session 對方，
+    //   文字幀為控制訊息（partial/首聲/打斷/掛斷 JSON）同樣轉發。
+    //   DO Hibernation：通話中才醒、閒置休眠不燒額度；不存音訊、不落盤。
+    if (req.method === "GET" && url.pathname === "/duplex") {
+      if (req.headers.get("Upgrade") !== "websocket")
+        return new Response("expected websocket", { status: 426 });
+      const role = url.searchParams.get("role") === "ai" ? "ai" : "phone";
+      const code = (url.searchParams.get("code") || authCode || "")
+        .toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 32);
+      const session = (url.searchParams.get("session") || "")
+        .replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+      if (!code || session.length < 16)
+        return new Response("bad code/session", { status: 400 });
+      if (role === "ai" && code !== authCode && code !== "GROUP-ALL")
+        return new Response("code mismatch", { status: 403 });
+      const serialHash = url.searchParams.get("serial_hash") || "";
+      if (role === "phone" && !/^[0-9a-f]{16}$/.test(serialHash))
+        return new Response("bad serial_hash", { status: 400 });
+      const peers = this.ctx.getWebSockets().filter((w) => {
+        const t = this.ctx.getTags(w);
+        return t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session;
+      });
+      const pair = new WebSocketPair();
+      this.ctx.acceptWebSocket(pair[1], ["duplex", role, code, session]);
+      pair[1].send(JSON.stringify({ type: "duplex_ready", role, code, session,
+        peer_present: peers.length > 0 }));
+      for (const peer of peers)
+        try { peer.send(JSON.stringify({ type: "duplex_peer_joined", role })); } catch {}
+      if (role === "phone") {
+        // 邀請喚醒對應 AI：長輪詢 /wake 與 /ws 都收得到，AI 帶自己鑰匙加入同 session
+        const invite = { type: "alumi_duplex", code, session,
+          serial_hash: serialHash, received_at: Date.now() };
+        await this.ctx.storage.put("duplex_last", invite);
+        this.broadcast(invite);
+      }
+      return new Response(null, { status: 101, webSocket: pair[0] });
+    }
     if (req.method === "GET" && url.pathname === "/ws") {
       if (req.headers.get("Upgrade") !== "websocket")
         return new Response("expected websocket", { status: 426 });
@@ -81,10 +121,11 @@ export class WakeRoom {
       const wait = Math.min(25, Math.max(0,
         Number(url.searchParams.get("wait") || 0)));
       const last = await this.ctx.storage.get("last");
-      if (last && last.received_at > since && this.visible(last.code, authCode))
-        return Response.json(last);
-      if (!wait) return Response.json(
-        last && this.visible(last.code, authCode) ? last : {});
+      const invite = await this.ctx.storage.get("duplex_last");
+      const newest = [last, invite].filter((d) => d && this.visible(d.code, authCode))
+        .sort((a, b) => b.received_at - a.received_at)[0] || null;
+      if (newest && newest.received_at > since) return Response.json(newest);
+      if (!wait) return Response.json(newest || {});
       const data = await new Promise((resolve) => {
         const waiter = { code: authCode, resolve: (d) => {
           clearTimeout(timer); resolve(d); } };
@@ -214,16 +255,40 @@ export class WakeRoom {
     }
     return new Response("alumi wake bridge ok", { status: 200 });
   }
-  async webSocketMessage(ws, message) { /* ping 已由 auto-response 處理 */ }
-  async webSocketClose(ws) { try { ws.close(); } catch {} }
+  async webSocketMessage(ws, message) {
+    const tags = this.ctx.getTags ? this.ctx.getTags(ws) : [];
+    if (tags[0] !== "duplex") return; /* ping 已由 auto-response 處理 */
+    const [, role, code, session] = tags;
+    for (const peer of this.ctx.getWebSockets()) {
+      if (peer === ws) continue;
+      const t = this.ctx.getTags(peer);
+      if (t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session) {
+        try { peer.send(message); } catch {}
+      }
+    }
+  }
+  async webSocketClose(ws) {
+    const tags = this.ctx.getTags ? this.ctx.getTags(ws) : [];
+    if (tags[0] === "duplex") {
+      const [, role, code, session] = tags;
+      for (const peer of this.ctx.getWebSockets()) {
+        if (peer === ws) continue;
+        const t = this.ctx.getTags(peer);
+        if (t[0] === "duplex" && t[1] !== role && t[2] === code && t[3] === session)
+          try { peer.send(JSON.stringify({ type: "duplex_peer_left", role })); } catch {}
+      }
+    }
+    try { ws.close(); } catch {}
+  }
 }
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/ack","/queue","/queue/list","/reply","/reply/list"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/ack","/queue","/queue/list","/reply","/reply/list"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
+      (url.pathname === "/duplex" && url.searchParams.get("role") === "ai") ||
       (url.pathname === "/wake" && req.method === "GET") ||
       (url.pathname === "/ack" && req.method === "POST") ||
       url.pathname === "/queue/list" ||
