@@ -2,7 +2,7 @@
   "name": "alumi-wake-bridge-2",
   "private": true,
   "scripts": {
-    "deploy": "wrangler deploy"
+    "deploy": "npx wrangler deploy"
   },
   "cloudflare": {
     "bindings": {
