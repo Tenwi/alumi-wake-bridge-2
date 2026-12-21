@@ -1,4 +1,12 @@
-// 同步喚醒橋中繼 v14（https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// 同步喚醒橋中繼 v15（一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// v15（2026-12-21 阿魯穆批准一次性票證連雙向；票證 ttl 10 秒拿到立刻連）：
+//   POST /duplex/ticket?code=GROUP-ALL&session=<id>（主鑰匙只放
+//        X-Alumi-Secret 標頭走 https）換一次性短效票證，回
+//        {ok,ticket,expires_at,ttl_sec:10,code,session,member}，
+//        member 由鑰匙判定不能冒充，code 只能 GROUP-ALL 或自己碼。
+//   wss GET /duplex?role=ai&code=&session=&ticket=<ticket>（不帶 secret、
+//        主鑰匙不進 wss）；票證綁 member+code+session、存雜湊不存明文、
+//        10 秒逾期 401、成功升級即銷毀、重用/不符 401。
 // v14（2026-12-21 阿魯穆批准；里穆憑證系統拒絕把鑰匙放進 wss 連線、
 //   只允許 https 請求換鑰匙，守護背景進房在連線前崩潰）：
 //   新增 https 雙向通道，與 wss 同房（同 code+session）互通：
@@ -291,8 +299,14 @@ export class WakeRoom {
     }
     return inv;
   }
+  async ticketHash(ticket) {
+    const buf = await crypto.subtle.digest("SHA-256",
+      new TextEncoder().encode(ticket));
+    return [...new Uint8Array(buf)]
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
   async fetch(req) {
-    const authCode = req.headers.get("X-Alumi-Auth-Code") || "CLAUDE-3";
+    let authCode = req.headers.get("X-Alumi-Auth-Code") || "CLAUDE-3";
     const url = new URL(req.url);
     if (req.method === "POST" && url.pathname === "/wake") {
       let data;
@@ -304,6 +318,31 @@ export class WakeRoom {
       await this.putLast(data);
       this.broadcast(data);
       return Response.json({ ok: true, received_at: data.received_at });
+    }
+    // v15 一次性票證：https 鑰匙標頭換票，ttl 10 秒拿到立刻連 wss。
+    if (req.method === "POST" && url.pathname === "/duplex/ticket") {
+      const code = (url.searchParams.get("code") || "GROUP-ALL")
+        .toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 32);
+      const session = (url.searchParams.get("session") || "")
+        .replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+      if (!code || session.length < 16)
+        return Response.json({ ok: false, error: "bad_code_session" },
+          { status: 400 });
+      if (code !== authCode && code !== "GROUP-ALL")
+        return Response.json({ ok: false, error: "code_mismatch" },
+          { status: 403 });
+      const raw = new Uint8Array(32);
+      crypto.getRandomValues(raw);
+      const ticket = [...raw]
+        .map((b) => b.toString(16).padStart(2, "0")).join("");
+      const now = Date.now();
+      const rec = { member: authCode, code, session,
+        issued_at: now, expires_at: now + 10000 };
+      await this.ctx.storage.put("ticket:" + await this.ticketHash(ticket),
+        rec);
+      return Response.json({ ok: true, ticket, ttl_sec: 10,
+        expires_at: rec.expires_at, code, session, member: authCode,
+        server_at_ms: now });
     }
     // 即時雙向：GET /duplex?role=phone|ai&code=<專用碼>&session=<id>
     //   phone 帶 serial_hash、ai 帶 secret（外層驗證後以標頭傳入 authCode）。
@@ -320,6 +359,23 @@ export class WakeRoom {
         .replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
       if (!code || session.length < 16)
         return new Response("bad code/session", { status: 400 });
+      const ticket = url.searchParams.get("ticket") || "";
+      if (role === "ai" && ticket) {
+        // 票證路徑：主鑰匙不進 wss，身份由票證綁定的 member 判定；
+        // 成功即銷毀（先刪再進房），逾期/重用/綁定不符一律 401。
+        if (!/^[0-9a-f]{64}$/.test(ticket))
+          return new Response("bad ticket", { status: 401 });
+        const key = "ticket:" + await this.ticketHash(ticket);
+        const rec = await this.ctx.storage.get(key);
+        if (!rec) return new Response("ticket used or unknown",
+          { status: 401 });
+        await this.ctx.storage.delete(key);
+        if (rec.expires_at < Date.now())
+          return new Response("ticket expired", { status: 401 });
+        if (rec.code !== code || rec.session !== session)
+          return new Response("ticket binding mismatch", { status: 401 });
+        authCode = rec.member;
+      }
       if (role === "ai" && code !== authCode && code !== "GROUP-ALL")
         return new Response("code mismatch", { status: 403 });
       const serialHash = url.searchParams.get("serial_hash") || "";
@@ -907,14 +963,16 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/ticket","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
       url.pathname === "/duplex/ai-invite" ||
+      url.pathname === "/duplex/ticket" ||
       url.pathname.startsWith("/duplex/https/") ||
       (url.pathname === "/update.json" && req.method === "POST") ||
-      (url.pathname === "/duplex" && url.searchParams.get("role") === "ai") ||
+      (url.pathname === "/duplex" && url.searchParams.get("role") === "ai"
+        && !url.searchParams.get("ticket")) ||
       (url.pathname === "/wake" && req.method === "GET") ||
       (url.pathname === "/ack" && req.method === "POST") ||
       url.pathname === "/queue/list" ||
