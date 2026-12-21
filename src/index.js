@@ -1,4 +1,10 @@
-// 同步喚醒橋中繼 v12（AI對AI雙向邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// 同步喚醒橋中繼 v13（AI對AI雙向邀請專屬保存＋2秒目標＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// v13（2026-12-21 阿魯穆定案「所有步驟總共最多延遲2秒內、300秒太長」）：
+//   AI 雙向邀請改專屬保存 ai_duplex_last:<目標碼>，不寫共用 last 格，
+//   之後來的互打包/錄音喚醒蓋不掉邀請；/wake 優先回未逾期且
+//   received_at>since 的 AI 邀請（守護先進房、再處理其他訊號）。
+//   邀請逾時維持 120 秒不拉長遮掩慢——2 秒是叫醒→進房→首幀的
+//   速度目標，逾時只是失效保護，不是允許慢 120 秒。
 // v12（AI對AI即時雙向，2026-12-21 阿魯穆指示）：
 //   POST /duplex/ai-invite?to=<目標AI碼>&session=<id>&secret=<自己的鑰匙>
 //   發起者須已在 GROUP-ALL 同 session 房內（member=authCode），中繼廣播
@@ -101,7 +107,13 @@ export class WakeRoom {
     await this.ctx.storage.put("last", data);
     await this.ctx.storage.put("last:" + (data.code || "CLAUDE-3"), data);
   }
-  async newestFor(authCode) {
+  async newestFor(authCode, since = 0) {
+    // v13：AI 雙向邀請專屬保存、優先交付。邀請後就算先來一包互打包，
+    // 守護長輪詢也先拿到邀請進房（2 秒目標），不會被蓋掉查不到。
+    const aiInvite = await this.ctx.storage.get("ai_duplex_last:" + authCode);
+    if (aiInvite && aiInvite.received_at > since
+        && aiInvite.expires_at > Date.now())
+      return aiInvite;
     const cands = [await this.ctx.storage.get("last"),
       await this.ctx.storage.get("last:" + authCode),
       await this.ctx.storage.get("last:GROUP-ALL"),
@@ -272,7 +284,8 @@ export class WakeRoom {
       const invite = { type: "alumi_ai_duplex", code: to, to,
         from: authCode, session, room: "GROUP-ALL",
         received_at: now, expires_at: now + 120000 };
-      await this.putLast(invite);
+      // v13 專屬保存，不寫共用 last：互打包蓋不掉邀請。
+      await this.ctx.storage.put("ai_duplex_last:" + to, invite);
       this.broadcast(invite);
       return Response.json({ ok: true, to, from: authCode, session,
         expires_at: invite.expires_at });
@@ -330,7 +343,7 @@ export class WakeRoom {
       const since = Number(url.searchParams.get("since") || 0);
       const wait = Math.min(25, Math.max(0,
         Number(url.searchParams.get("wait") || 0)));
-      const newest = await this.newestFor(authCode);
+      const newest = await this.newestFor(authCode, since);
       if (newest && newest.received_at > since) return Response.json(newest);
       if (!wait) return Response.json(newest || {});
       const data = await new Promise((resolve) => {
