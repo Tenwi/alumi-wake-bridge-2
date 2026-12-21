@@ -1,4 +1,27 @@
-// 同步喚醒橋中繼 v13（AI對AI雙向邀請專屬保存＋2秒目標＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// 同步喚醒橋中繼 v14（https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// v14（2026-12-21 阿魯穆批准；里穆憑證系統拒絕把鑰匙放進 wss 連線、
+//   只允許 https 請求換鑰匙，守護背景進房在連線前崩潰）：
+//   新增 https 雙向通道，與 wss 同房（同 code+session）互通：
+//   POST /duplex/https/join?code=GROUP-ALL&session=<id>（鑰匙放
+//        X-Alumi-Secret 標頭或 ?secret=，身份 authCode 由鑰匙判定）
+//        登記 https 成員（心跳 45 秒，poll/send 自動續命），回
+//        duplex_ready＋members＋cursor（事件序號起點）。
+//   GET  /duplex/https/poll?code=&session=&since=<seq>&wait=25
+//        長輪詢收同房事件（文字/音訊幀 base64/進出房），只收自己房、
+//        不收自己送的；第三人不在房收不到。
+//   POST /duplex/https/send?code=&session=  body JSON：
+//        {kind:"text",text:"<JSON控制訊息>"} 或
+//        {kind:"audio",data_b64:"<12B頭+ADPCM>"} 或
+//        {kind:"audio_batch",frames_b64:[...≤50]} 或
+//        {kind:"hello",text:"<ai_hello JSON>",data_b64:"<首幀音訊>"}
+//        （文字+音訊首幀一趟送完，1 秒目標少一趟往返）；
+//        轉發 wss 房員（群房音訊包裝寄件人、文字注入 from）＋排入
+//        https 房員佇列。未 join 先 send 視為隱含進房（省一趟往返，
+//        1 秒首幀目標：守護被叫醒後第一個 https 請求就送 ai_hello）。
+//   POST /duplex/https/leave?code=&session= 離房通知同房。
+//   不寫 duplex_incoming、不響使用者手機；code 只能 GROUP-ALL 或自己碼。
+//   事件佇列在 DO 記憶體（通話中長輪詢保持 DO 醒著；DO 重啟後 poll/
+//   send 自動重新登記，舊事件不補送——首幀/即時幀不落盤，同 wss）。
 // v13（2026-12-21 阿魯穆定案「所有步驟總共最多延遲2秒內、300秒太長」）：
 //   AI 雙向邀請改專屬保存 ai_duplex_last:<目標碼>，不寫共用 last 格，
 //   之後來的互打包/錄音喚醒蓋不掉邀請；/wake 優先回未逾期且
@@ -93,6 +116,10 @@ export class WakeRoom {
     this.waiters = new Set();
     this.ackWaiters = new Map(); // session -> Set<resolve>，首聲 ack 長輪詢
     this.phoneWaiters = new Set(); // 手機雙向來電長輪詢 {hash, resolve}
+    this.httpsMembers = new Map(); // "code|session|member" -> {code,session,member,expires}
+    this.httpsEvents = new Map();  // "code|session" -> [{seq,from,kind,text?,data_b64?,at}]
+    this.httpsSeq = 0;
+    this.httpsWaiters = new Set(); // {code,session,member,since,resolve}
     // 心跳自動回應，不喚醒休眠中的 DO、不計費
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair("ping", "pong"));
@@ -153,8 +180,99 @@ export class WakeRoom {
     return tags[4] || (tags[1] === "phone" ? "PHONE" : tags[2]);
   }
   membersOf(code, session) {
-    return this.roomSockets(code, session)
+    const out = this.roomSockets(code, session)
       .map((w) => this.memberOf(this.ctx.getTags(w)));
+    const now = Date.now();
+    for (const [k, m] of this.httpsMembers) {
+      if (m.expires <= now) { this.httpsMembers.delete(k); continue; }
+      if (m.code === code && m.session === session
+          && !out.includes(m.member)) out.push(m.member);
+    }
+    return out;
+  }
+  // ---- v14 https 雙向通道 ----
+  httpsRoomKey(code, session) { return code + "|" + session; }
+  httpsTouch(code, session, member) {
+    const key = code + "|" + session + "|" + member;
+    const isNew = !this.httpsMembers.has(key)
+      || this.httpsMembers.get(key).expires <= Date.now();
+    this.httpsMembers.set(key,
+      { code, session, member, expires: Date.now() + 45000 });
+    return isNew;
+  }
+  httpsEnqueue(code, session, from, kind, payload) {
+    const ev = { seq: ++this.httpsSeq, from, kind, at: Date.now(),
+      ...payload };
+    const key = this.httpsRoomKey(code, session);
+    const list = this.httpsEvents.get(key) || [];
+    list.push(ev);
+    const cutoff = Date.now() - 120000;
+    this.httpsEvents.set(key,
+      list.filter((e) => e.at > cutoff).slice(-500));
+    for (const w of [...this.httpsWaiters]) {
+      if (w.code !== code || w.session !== session) continue;
+      if (from === w.member || ev.seq <= w.since) continue;
+      this.httpsWaiters.delete(w); w.resolve();
+    }
+    return ev;
+  }
+  httpsEventsSince(code, session, member, since) {
+    const list = this.httpsEvents.get(
+      this.httpsRoomKey(code, session)) || [];
+    return list.filter((e) => e.seq > since && e.from !== member);
+  }
+  // https 成員進房通知：wss 房員收 peer_joined、https 房員收事件
+  httpsAnnounceJoin(code, session, member) {
+    for (const peer of this.roomSockets(code, session))
+      try { peer.send(JSON.stringify(
+        { type: "duplex_peer_joined", role: "ai", member,
+          transport: "https" })); } catch {}
+    this.httpsEnqueue(code, session, member, "peer_joined",
+      { text: JSON.stringify({ type: "duplex_peer_joined",
+        role: "ai", member, transport: "https" }) });
+  }
+  httpsAnnounceLeave(code, session, member) {
+    for (const peer of this.roomSockets(code, session))
+      try { peer.send(JSON.stringify(
+        { type: "duplex_peer_left", role: "ai", member,
+          transport: "https" })); } catch {}
+    this.httpsEnqueue(code, session, member, "peer_left",
+      { text: JSON.stringify({ type: "duplex_peer_left",
+        role: "ai", member, transport: "https" }) });
+  }
+  // 轉發一幀給同房：wss 房員即時 send、https 房員排佇列；不回送寄件人
+  forwardFrame(code, session, member, kind, text, audioBytes) {
+    const group = code === "GROUP-ALL";
+    let wssText = text, wssAudio = audioBytes;
+    if (kind === "text" && group) {
+      try {
+        const obj = JSON.parse(text);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          obj.from = member; wssText = JSON.stringify(obj);
+        }
+      } catch {}
+    }
+    if (kind === "audio" && group) {
+      const sender = new TextEncoder().encode(member);
+      const out = new Uint8Array(1 + sender.length + audioBytes.length);
+      out[0] = sender.length; out.set(sender, 1);
+      out.set(audioBytes, 1 + sender.length);
+      wssAudio = out.buffer;
+    }
+    for (const peer of this.roomSockets(code, session)) {
+      const t = this.ctx.getTags(peer);
+      if (this.memberOf(t) === member && t[1] === "ai") continue;
+      if (!group && t[1] === "ai") continue; // 1對1 只給手機
+      try { peer.send(kind === "text" ? wssText : wssAudio); } catch {}
+    }
+    if (kind === "text")
+      return this.httpsEnqueue(code, session, member, "text",
+        { text: wssText });
+    let bin = "";
+    for (let i = 0; i < audioBytes.length; i += 8192)
+      bin += String.fromCharCode(...audioBytes.subarray(i, i + 8192));
+    return this.httpsEnqueue(code, session, member, "audio",
+      { data_b64: btoa(bin) });
   }
   async putDuplexInvite(invite) {
     await this.ctx.storage.put("duplex_incoming:" + invite.serial_hash, invite);
@@ -289,6 +407,126 @@ export class WakeRoom {
       this.broadcast(invite);
       return Response.json({ ok: true, to, from: authCode, session,
         expires_at: invite.expires_at });
+    }
+    // v14 https 雙向通道：join/poll/send/leave（鑰匙判定身份、不響手機）
+    if (url.pathname.startsWith("/duplex/https/")) {
+      const code = (url.searchParams.get("code") || "GROUP-ALL")
+        .toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 32);
+      const session = (url.searchParams.get("session") || "")
+        .replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+      if (!code || session.length < 16)
+        return Response.json({ ok: false, error: "bad_code_session" },
+          { status: 400 });
+      if (code !== authCode && code !== "GROUP-ALL")
+        return Response.json({ ok: false, error: "code_mismatch" },
+          { status: 403 });
+      const member = authCode;
+      if (req.method === "POST" && url.pathname === "/duplex/https/join") {
+        const isNew = this.httpsTouch(code, session, member);
+        if (isNew) this.httpsAnnounceJoin(code, session, member);
+        return Response.json({ ok: true, type: "duplex_ready",
+          transport: "https", code, session, member,
+          members: this.membersOf(code, session),
+          cursor: this.httpsSeq, server_at_ms: Date.now() });
+      }
+      if (req.method === "POST" && url.pathname === "/duplex/https/leave") {
+        const key = code + "|" + session + "|" + member;
+        if (this.httpsMembers.delete(key))
+          this.httpsAnnounceLeave(code, session, member);
+        return Response.json({ ok: true });
+      }
+      if (req.method === "GET" && url.pathname === "/duplex/https/poll") {
+        if (this.httpsTouch(code, session, member))
+          this.httpsAnnounceJoin(code, session, member);
+        const since = Number(url.searchParams.get("since") || 0);
+        const wait = Math.min(25, Math.max(0,
+          Number(url.searchParams.get("wait") || 0)));
+        let events = this.httpsEventsSince(code, session, member, since);
+        if (!events.length && wait) {
+          await new Promise((resolve) => {
+            const waiter = { code, session, member, since,
+              resolve: () => { clearTimeout(timer); resolve(); } };
+            const timer = setTimeout(() => {
+              this.httpsWaiters.delete(waiter); resolve();
+            }, wait * 1000);
+            this.httpsWaiters.add(waiter);
+          });
+          this.httpsTouch(code, session, member);
+          events = this.httpsEventsSince(code, session, member, since);
+        }
+        return Response.json({ ok: true, transport: "https", member,
+          members: this.membersOf(code, session),
+          cursor: events.length ? events[events.length - 1].seq : since,
+          events, server_at_ms: Date.now() });
+      }
+      if (req.method === "POST" && url.pathname === "/duplex/https/send") {
+        const text = await req.text();
+        if (text.length > 262144)
+          return Response.json({ ok: false, error: "too_large" },
+            { status: 413 });
+        let data;
+        try { data = JSON.parse(text); }
+        catch { return Response.json({ ok: false, error: "bad_json" },
+          { status: 400 }); }
+        // 隱含進房：守護第一個請求就送首幀，不多一趟 join 往返
+        if (this.httpsTouch(code, session, member))
+          this.httpsAnnounceJoin(code, session, member);
+        const b64 = (v) => {
+          if (typeof v !== "string" || v.length > 90000) return null;
+          try {
+            const bin = atob(v);
+            const out = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+          } catch { return null; }
+        };
+        let last = null, sent = 0;
+        if (data.kind === "hello") {
+          if (typeof data.text !== "string" || !data.text
+              || data.text.length > 16384)
+            return Response.json({ ok: false, error: "bad_text" },
+              { status: 400 });
+          const bytes = b64(data.data_b64);
+          if (!bytes || bytes.length <= 12 || bytes.length > 65536)
+            return Response.json({ ok: false, error: "bad_audio" },
+              { status: 400 });
+          this.forwardFrame(code, session, member, "text",
+            data.text, null);
+          last = this.forwardFrame(code, session, member, "audio",
+            null, bytes); sent = 2;
+        } else if (data.kind === "text") {
+          if (typeof data.text !== "string" || !data.text
+              || data.text.length > 16384)
+            return Response.json({ ok: false, error: "bad_text" },
+              { status: 400 });
+          last = this.forwardFrame(code, session, member, "text",
+            data.text, null); sent = 1;
+        } else if (data.kind === "audio" || data.kind === "audio_batch") {
+          const frames = data.kind === "audio" ? [data.data_b64]
+            : data.frames_b64;
+          if (!Array.isArray(frames) || !frames.length
+              || frames.length > 50)
+            return Response.json({ ok: false, error: "bad_frames" },
+              { status: 400 });
+          for (const f of frames) {
+            const bytes = b64(f);
+            if (!bytes || bytes.length <= 12 || bytes.length > 65536)
+              return Response.json({ ok: false, error: "bad_audio" },
+                { status: 400 });
+            last = this.forwardFrame(code, session, member, "audio",
+              null, bytes); sent++;
+          }
+        } else {
+          return Response.json({ ok: false, error: "bad_kind" },
+            { status: 400 });
+        }
+        return Response.json({ ok: true, sent, member,
+          members: this.membersOf(code, session),
+          cursor: last ? last.seq : this.httpsSeq,
+          server_at_ms: Date.now() });
+      }
+      return Response.json({ ok: false, error: "bad_https_duplex_path" },
+        { status: 404 });
     }
     // 手機雙向來電長輪詢：任何專用碼打來都收（不用預選），since 防重響同一通
     if (req.method === "GET" && url.pathname === "/duplex/invite") {
@@ -622,6 +860,22 @@ export class WakeRoom {
         try { peer.send(out); } catch {}
       }
     }
+    // v14：wss 幀同步排入同房 https 成員佇列（原幀未包裝、from 欄標寄件人）
+    if ([...this.httpsMembers.values()].some((m) =>
+        m.code === code && m.session === session
+        && m.member !== member && m.expires > Date.now())) {
+      if (typeof message === "string") {
+        this.httpsEnqueue(code, session, member, "text",
+          { text: typeof out === "string" ? out : message });
+      } else {
+        const bytes = new Uint8Array(message);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 8192)
+          bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        this.httpsEnqueue(code, session, member, "audio",
+          { data_b64: btoa(bin) });
+      }
+    }
   }
   async webSocketClose(ws) {
     const tags = this.ctx.getTags ? this.ctx.getTags(ws) : [];
@@ -653,11 +907,12 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/decline","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
       url.pathname === "/duplex/ai-invite" ||
+      url.pathname.startsWith("/duplex/https/") ||
       (url.pathname === "/update.json" && req.method === "POST") ||
       (url.pathname === "/duplex" && url.searchParams.get("role") === "ai") ||
       (url.pathname === "/wake" && req.method === "GET") ||
