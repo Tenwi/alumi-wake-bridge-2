@@ -1,4 +1,11 @@
-// 同步喚醒橋中繼 v11（HTTPS 線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// 同步喚醒橋中繼 v12（AI對AI雙向邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-21）：
+// v12（AI對AI即時雙向，2026-12-21 阿魯穆指示）：
+//   POST /duplex/ai-invite?to=<目標AI碼>&session=<id>&secret=<自己的鑰匙>
+//   發起者須已在 GROUP-ALL 同 session 房內（member=authCode），中繼廣播
+//   type=alumi_ai_duplex、code=to（visible 只推目標 AI，第三人收不到、
+//   不響使用者手機、不存手機來電邀請），帶 from/session/room/expires_at
+//   （120 秒逾時失效）；目標守護 /wake 長輪詢收到 wake 後進群房接聽。
+//   to 沒設鑰匙 409、to=自己 400、發起者不在房 409、目標已在房回 already_present。
 // 線上更新清單（修 App 預設讀中繼 /update.json 但舊版無此路由、HTTPS 永遠讀不到）：
 //   GET  /update.json 公開免鑰匙，回已發布清單（DO storage "update_manifest"，
 //        Cache-Control: no-store）；還沒發布回 404 JSON
@@ -236,6 +243,39 @@ export class WakeRoom {
         }
       }
       return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+    // AI對AI雙向邀請：發起者已在群房，廣播叫醒目標 AI 守護進房。
+    // 不響手機（不寫 duplex_incoming）、不推第三人（code=to，visible 把關）。
+    if (req.method === "POST" && url.pathname === "/duplex/ai-invite") {
+      const to = (url.searchParams.get("to") || "")
+        .toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 32);
+      const session = (url.searchParams.get("session") || "")
+        .replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+      if (!to || session.length < 16)
+        return Response.json({ ok: false, error: "bad_to_session" },
+          { status: 400 });
+      if (to === authCode || to === "GROUP-ALL" || to === "PHONE")
+        return Response.json({ ok: false, error: "bad_to" }, { status: 400 });
+      const configured = (req.headers.get("X-Alumi-Codes") || "")
+        .split(",").filter(Boolean);
+      if (!configured.includes(to))
+        return Response.json({ ok: false, error: "no_key_for_code", to,
+          codes: configured }, { status: 409 });
+      const members = this.membersOf("GROUP-ALL", session);
+      if (!members.includes(authCode))
+        return Response.json({ ok: false, error: "caller_not_in_room",
+          members }, { status: 409 });
+      if (members.includes(to))
+        return Response.json({ ok: true, already_present: true, to,
+          from: authCode, session, members });
+      const now = Date.now();
+      const invite = { type: "alumi_ai_duplex", code: to, to,
+        from: authCode, session, room: "GROUP-ALL",
+        received_at: now, expires_at: now + 120000 };
+      await this.putLast(invite);
+      this.broadcast(invite);
+      return Response.json({ ok: true, to, from: authCode, session,
+        expires_at: invite.expires_at });
     }
     // 手機雙向來電長輪詢：任何專用碼打來都收（不用預選），since 防重響同一通
     if (req.method === "GET" && url.pathname === "/duplex/invite") {
@@ -600,10 +640,11 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/decline","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
+    if (!["/wake","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/decline","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
+      url.pathname === "/duplex/ai-invite" ||
       (url.pathname === "/update.json" && req.method === "POST") ||
       (url.pathname === "/duplex" && url.searchParams.get("role") === "ai") ||
       (url.pathname === "/wake" && req.method === "GET") ||
