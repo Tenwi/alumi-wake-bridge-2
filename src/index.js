@@ -634,6 +634,14 @@ export class WakeRoom {
       await this.pruneBells(now);
       await this.scheduleBellAlarm();
       this.wakeBellWaiters(bell);
+      // v20：建鈴立刻廣播喚醒訊號給收件守護長輪詢（不等姐姐交付/
+      // alarm重送），守護收到先真觸發叫醒再 POST /bell/guard-ack。
+      const signal = { type: "alumi_wake", queue: "bell-" + bell.id,
+        code: this.bellCode(bell.recipient), serial_hash: "",
+        ts: now, received_at: now, bell_id: bell.id,
+        recipient: bell.recipient, via: "bell_create" };
+      await this.putLast(signal);
+      this.broadcast(signal);
       return Response.json({ ok: true, id: bell.id, bell,
         ...guardFields, server_at_ms: now });
     }
