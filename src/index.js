@@ -97,7 +97,7 @@
 //   邀請逾時維持 120 秒不拉長遮掩慢——2 秒是叫醒→進房→首幀的
 //   速度目標，逾時只是失效保護，不是允許慢 120 秒。
 // v12（AI對AI即時雙向，2026-12-21 阿魯穆指示）：
-//   POST /duplex/ai-invite?to=<目標AI碼>&session=<id>&secret=<自己的鑰匙>
+//   POST /duplex/ai-invite?to=<目標AI碼>&session=<id>（鑰匙放 X-Alumi-Secret 標頭）
 //   發起者須已在 GROUP-ALL 同 session 房內（member=authCode），中繼廣播
 //   type=alumi_ai_duplex、code=to（visible 只推目標 AI，第三人收不到、
 //   不響使用者手機、不存手機來電邀請），帶 from/session/room/expires_at
@@ -107,7 +107,7 @@
 //   GET  /update.json 公開免鑰匙，回已發布清單（DO storage "update_manifest"，
 //        Cache-Control: no-store）；還沒發布回 404 JSON
 //        {ok:false,error:"no_update_manifest"}，App 收到會自動退回 Drive 共用夾軌道。
-//   POST /update.json 帶任一已設分碼鑰匙才能發布（?secret=<自己的鑰匙> 或
+//   POST /update.json 帶任一已設分碼鑰匙才能發布（（鑰匙放 X-Alumi-Secret 標頭） 或
 //        X-Alumi-Secret 標頭，發布者身份由鑰匙判定 authCode、不能冒充）；
 //        驗 format=alumi-update/1、package、version_code 正整數且嚴格大於
 //        已發布版（同版/降版 409，不覆寫）、sha256 64 位十六進位、
@@ -131,7 +131,7 @@
 //   手機加入清邀請；decline 通知房內所有 AI。1 對 1 接口/轉發全相容 v9。
 // v9 基礎（雙向來電不用預選，2026-12-21）：
 // 雙向來電：AI 先進線打手機，不用使用者預先選誰會打來：
-//   AI 連 /duplex?role=ai&code=<自己的碼>&session=<隨機>&serial_hash=<手機雜湊>&secret=<自己的鑰匙>
+//   AI 連 /duplex?role=ai&code=<自己的碼>&session=<隨機>&serial_hash=<手機雜湊>（鑰匙放 X-Alumi-Secret 標頭）
 //   中繼存來電邀請（90 秒有效）並喚醒手機長輪詢：
 //   GET  /duplex/invite?serial_hash=<手機雜湊>&since=<ms>&wait=25（App 背景守望，任何專用碼都收）
 //   手機自己響鈴顯示是誰打來，使用者按接聽才連 /duplex?role=phone 同 session
@@ -139,7 +139,7 @@
 //   通知 AI 並清除邀請。AI 掛斷/逾時邀請自動失效，不響舊來電。
 // v8 基礎（AI互打 /call＋/codes，2026-12-21）：
 // AI互打：里穆/哥哥/小黑三人互打，送包指定打給誰、進對方佇列叫醒對方：
-//   POST /call?to=<對方專用碼>&name=<call.zip>&secret=<自己的鑰匙>  body=zip包
+//   POST /call?to=<對方專用碼>&name=<call.zip>（鑰匙放 X-Alumi-Secret 標頭）  body=zip包
 //   寄件人 from 由中繼依鑰匙判定（authCode），參數/標頭寫的 from 一律不信、不能冒充；
 //   包存進對方佇列（code=to），喚醒訊號 type=alumi_call 只推給對方；
 //   對方用既有 /wake 長輪詢或巡查 /queue/list 看到（meta 帶 from/to），
@@ -147,7 +147,7 @@
 //   第三人 list 看不到、GET/DELETE 404、喚醒不推＝不能互聽；寄件人自己也看不到
 //   已送出的包（to=自己或 GROUP-ALL 群通除外，群通是明示全員可見）。
 //   to 沒設鑰匙的碼回 409（對方還沒接入，不假裝送達）；錯鑰匙 401。
-//   GET /codes?secret=<自己的鑰匙> 只回哪些專用碼已設鑰匙（不回鑰匙值），
+//   GET /codes（鑰匙放 X-Alumi-Secret 標頭） 只回哪些專用碼已設鑰匙（不回鑰匙值），
 //   用來確認哥哥 WAKE_SECRET_ALUMI_BRO 有沒有設。
 // 客戶端一律帶瀏覽器 User-Agent，否則 Cloudflare 回 403 error 1010（第125節）。
 // v7 基礎（即時雙向 /duplex＋v6分碼分流，2026-12-20 里穆也要中繼、阿魯穆指示）：
@@ -158,11 +158,11 @@
 // App 佇列直傳帶 X-Alumi-Code 標頭標明送給誰；GROUP-ALL 群通全部 AI 都看得到；
 // 沒帶碼的舊佇列只給 CLAUDE-3（相容舊 App）。鑰匙只放 Cloudflare 環境變數，
 // 不寫進程式/Drive/規格書；每個 AI 用一般 HTTPS 長輪詢即可，不用裝常駐程式：
-//   GET  /wake?secret=<自己的鑰匙>&since=<ms>&wait=25   長輪詢等喚醒（秒級）
-//   GET  /queue/list?secret=<自己的鑰匙>                只列自己的佇列
-//   GET  /queue?name=<檔名>&secret=<自己的鑰匙>          下載（別人的回 404）
-//   DELETE /queue?name=<檔名>&secret=<自己的鑰匙>        取走後刪
-//   POST /reply?name=<reply.zip>&serial_hash=<手機雜湊>&secret=<自己的鑰匙>
+//   GET  /wake（鑰匙放 X-Alumi-Secret 標頭）&since=<ms>&wait=25   長輪詢等喚醒（秒級）
+//   GET  /queue/list（鑰匙放 X-Alumi-Secret 標頭）                只列自己的佇列
+//   GET  /queue?name=<檔名>（鑰匙放 X-Alumi-Secret 標頭）          下載（別人的回 404）
+//   DELETE /queue?name=<檔名>（鑰匙放 X-Alumi-Secret 標頭）        取走後刪
+//   POST /reply?name=<reply.zip>&serial_hash=<手機雜湊>（鑰匙放 X-Alumi-Secret 標頭）
 // v5 基礎：
 // POST /queue?name=（App，X-Alumi-Serial-Hash）佇列zip直傳；
 // GET /queue/list|/queue?name=（守護，secret）下載、DELETE 刪；
@@ -173,10 +173,10 @@
 // 為何不用 KV：KV 最終一致性，寫入後其他地點最長 60 秒才看得到（官方文件），
 // 守護讀到舊訊號交替出現＝喚醒延遲與重複喚醒的根因之一。
 // DO 強一致＋WebSocket Hibernation：閒置休眠不計 duration，訊號到立刻推播。
-// 接口與 v1 相容：App POST /wake；AI GET /wake?secret= 查最新。
+// 接口與 v1 相容：App POST /wake；AI GET /wake（標頭鑰匙）查最新。
 // 新增：GET /wake?secret=&since=<ms>&wait=<秒> 伺服器長輪詢（最長 25 秒，
 //   有新訊號立刻回、沒有就掛著等，1 次請求等 25 秒，省請求額度）；
-//   GET /ws?secret= WebSocket 長連接，訊號到即推（最短路徑）。
+//   GET /ws（票證）WebSocket 長連接，訊號到即推（最短路徑）。
 export class WakeRoom {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -375,9 +375,9 @@ export class WakeRoom {
       .sort((a, b) => b.received_at - a.received_at);
   }
   // v17：舊鈴無 recipient 視 limu；合併/pending 按 recipient 分開
-  bellRecipient(b) { return b && b.recipient === "alumi" ? "alumi" : "limu"; }
+  bellRecipient(b) { return b && (b.recipient === "alumi" || b.recipient === "xiaohei") ? b.recipient : "limu"; }
   // v18：recipient 對應守護碼（實測碼 ALUMI，不是 ALUMI-BRO）
-  bellCode(recipient) { return recipient === "alumi" ? "ALUMI" : "LIMU"; }
+  bellCode(recipient) { return recipient === "alumi" ? "ALUMI" : recipient === "xiaohei" ? "CLAUDE-3" : "LIMU"; }
   // v18 佇列保留 15 分鐘；舊鈴無 queue_expires_at 以 received_at 推
   bellQueueExpires(b) {
     return b.queue_expires_at
@@ -571,7 +571,7 @@ export class WakeRoom {
       if (!data || typeof data !== "object" || Array.isArray(data))
         return Response.json({ ok: false, error: "bad_bell" },
           { status: 400 });
-      if (data.recipient !== "limu" && data.recipient !== "alumi")
+      if (data.recipient !== "limu" && data.recipient !== "alumi" && data.recipient !== "xiaohei")
         return Response.json({ ok: false, error: "bad_recipient" },
           { status: 400 });
       if (typeof data.id !== "string"
@@ -652,7 +652,7 @@ export class WakeRoom {
         Number.isFinite(waitRaw) ? waitRaw : 0));
       const recipParam = url.searchParams.get("recipient");
       if (recipParam !== null && recipParam !== "limu"
-          && recipParam !== "alumi")
+          && recipParam !== "alumi" && recipParam !== "xiaohei")
         return Response.json({ ok: false, error: "bad_recipient" },
           { status: 400 });
       let bell = this.latestPendingBell(
@@ -801,7 +801,8 @@ export class WakeRoom {
     if (url.pathname === "/bell/pending" && req.method === "GET") {
       await this.touchGuard(authCode);
       const recipient = authCode === "LIMU" ? "limu"
-        : authCode === "ALUMI" ? "alumi" : null;
+        : authCode === "ALUMI" ? "alumi"
+        : authCode === "CLAUDE-3" ? "xiaohei" : null;
       if (!recipient)
         return Response.json({ ok: false, error: "code_mismatch" },
           { status: 403 });
@@ -826,6 +827,7 @@ export class WakeRoom {
       return Response.json({ ok: true, guards: {
         limu: await this.guardInfo("limu", bells, now),
         alumi: await this.guardInfo("alumi", bells, now),
+        xiaohei: await this.guardInfo("xiaohei", bells, now),
       }, server_at_ms: now });
     }
     // v16 一顆鈴：GET /bell/log 最近 10 顆完整紀錄（驗證/App 看）
@@ -1234,7 +1236,7 @@ export class WakeRoom {
       this.broadcast(data);
       return Response.json({ ok: true, name, size: buf.byteLength });
     }
-    // AI互打：POST /call?to=<對方碼>&name=<call.zip>&secret=<自己的鑰匙>
+    // AI互打：POST /call?to=<對方碼>&name=<call.zip>（鑰匙放 X-Alumi-Secret 標頭）
     // from=authCode（外層依鑰匙判定），不信任何參數/標頭自稱的寄件人。
     if (req.method === "POST" && url.pathname === "/call") {
       const name = url.searchParams.get("name") || "";
