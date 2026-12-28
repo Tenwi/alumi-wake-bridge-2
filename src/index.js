@@ -1,4 +1,36 @@
-// 同步喚醒橋中繼 v17（鈴擴到阿魯米＋v16一顆鈴最小驗證＋v15一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-23）：
+// 同步喚醒橋中繼 v18（鈴備援：守護 ack＋alarm 補叫＋心跳＋v17鈴擴到阿魯米＋v16一顆鈴最小驗證＋v15一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-23）：
+// v18（2026-12-28 鈴備援；背景：阿魯米鈴姐姐 1.3 秒收鈴 0.3 秒送
+//   wake code=ALUMI、守護認 bell/ALUMI 通，斷在 peer worker 連線
+//   中斷沒輪詢、恢復才撿積壓，wake 只存 last:<code> 最新一包、
+//   守護離線就沒人重送）：鈴狀態機 pending（等姐姐）→ wake_sent
+//   （姐姐已送叫醒、等守護 ack）→ guard_acked（終局）；另
+//   failed/expired/superseded 終局。佇列保留 queue_expires_at=
+//   received_at+15 分鐘（expires_at 同值相容舊欄位），未
+//   guard_acked 前保留不掉包。姐姐 /bell/ack wake_ok=true →
+//   wake_sent、attempts=1、next_retry_at=now+60 秒排 DO alarm；
+//   wake_ok=false → 回 pending、sister_attempts++、
+//   redeliver_at=now+30 秒到期才再交付（redeliver_at>since 也算
+//   新交付），sister_attempts>=3 → failed；reason=
+//   unknown_recipient 的 ack failed 維持終局。DO alarm() 備援
+//   巡查：wake_sent 到期未 ack 重送叫醒（putLast+broadcast，
+//   格式同姐姐＋retry/bell_id/recipient），間隔依序 60/120/240
+//   秒、attempts 上限 4，4 後 240 秒到期未 ack → expired
+//   reason=no_guard_ack；pending 過佇列期限 → expired；
+//   test:true 鈴不重送（attempts 上限 1）。守護端點（需 secret，
+//   authCode 必須等於 recipient 對應碼 limu→LIMU、alumi→ALUMI，
+//   不符 403）：POST /bell/guard-ack {id} → guard_acked（重複
+//   alreadyAcked、過期回 expired 不復活）；GET /bell/pending 回
+//   自己碼未 ack 未過期鈴，守護恢復自己撿。守護心跳：GET /wake
+//   開始與結束、GET /ws、guard 端點更新 guard_seen:<authCode>
+//   （30 秒節流），online=心跳距今<=90 秒或有該碼 WS 連線；
+//   POST /bell 回應加 guard_online/guard_last_seen_at；
+//   GET /bell/status?serial_hash= 回兩守護 online/last_seen/
+//   pending/wake_sent 計數。同 id deduped、同 recipient 60 秒內
+//   pending/wake_sent 合併 merged 保留；新鈴建立時同 recipient
+//   舊未 ack 鈴標 superseded 不重送。GET /bell 只交付 pending
+//   未過期且 redeliver 到期者，view 加 attempts/
+//   queue_expires_at/redeliver_at。wake/queue/duplex/update
+//   既有路徑與里穆通路格式不動、不寫死鑰匙。
 // v17（2026-12-28 使用者拍板先中繼地基、里穆統籌：鈴從只叫里穆
 //   擴到阿魯米）：recipient 允許 "limu"/"alumi"（其他仍 400
 //   bad_recipient），鈴存 recipient；60 秒合併與 pending 查詢按
@@ -156,7 +188,8 @@ export class WakeRoom {
     this.httpsEvents = new Map();  // "code|session" -> [{seq,from,kind,text?,data_b64?,at}]
     this.httpsSeq = 0;
     this.httpsWaiters = new Set(); // {code,session,member,since,resolve}
-    this.bellWaiters = new Set(); // v16 一顆鈴長輪詢 {since,resolve}
+    this.bellWaiters = new Set(); // v16 一顆鈴長輪詢 {since,recipient,resolve}
+    this.guardSeenCache = new Map(); // v18 守護心跳寫入節流快取 code->ms
     // 心跳自動回應，不喚醒休眠中的 DO、不計費
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair("ping", "pong"));
@@ -343,16 +376,159 @@ export class WakeRoom {
   }
   // v17：舊鈴無 recipient 視 limu；合併/pending 按 recipient 分開
   bellRecipient(b) { return b && b.recipient === "alumi" ? "alumi" : "limu"; }
+  // v18：recipient 對應守護碼（實測碼 ALUMI，不是 ALUMI-BRO）
+  bellCode(recipient) { return recipient === "alumi" ? "ALUMI" : "LIMU"; }
+  // v18 佇列保留 15 分鐘；舊鈴無 queue_expires_at 以 received_at 推
+  bellQueueExpires(b) {
+    return b.queue_expires_at
+      || (b.received_at ? b.received_at + 900000 : b.expires_at) || 0;
+  }
+  bellUnacked(b) {
+    return b.status === "pending" || b.status === "wake_sent";
+  }
+  // v18 GET /bell 只交付 pending 未過期且 redeliver 到期者；
+  // redeliver_at>since 也算新交付（姐姐失敗後 App since 已推進仍收得到）
   latestPendingBell(bells, since, now, recipient) {
     return bells.find((b) => b.status === "pending"
-      && b.expires_at > now && b.received_at > since
+      && this.bellQueueExpires(b) > now
+      && (!b.redeliver_at || b.redeliver_at <= now)
+      && (b.received_at > since
+        || (b.redeliver_at && b.redeliver_at > since))
       && (!recipient || this.bellRecipient(b) === recipient)) || null;
   }
   wakeBellWaiters(bell) {
+    const now = Date.now();
     for (const w of [...this.bellWaiters]) {
-      if (bell.received_at <= w.since) continue;
+      if (w.recipient && w.recipient !== this.bellRecipient(bell))
+        continue;
+      if (!(bell.received_at > w.since
+          || (bell.redeliver_at && bell.redeliver_at > w.since)))
+        continue;
+      if (bell.redeliver_at && bell.redeliver_at > now) continue;
       this.bellWaiters.delete(w); w.resolve(bell);
     }
+  }
+  bellView(b) {
+    if (!b) return null;
+    const q = this.bellQueueExpires(b);
+    return { id: b.id, recipient: this.bellRecipient(b),
+      pressed_at: b.pressed_at, received_at: b.received_at,
+      expires_at: q, queue_expires_at: q, test: b.test === true,
+      status: b.status, attempts: b.attempts || 0,
+      sister_attempts: b.sister_attempts || 0,
+      redeliver_at: b.redeliver_at || null,
+      next_retry_at: b.next_retry_at || null };
+  }
+  // v18 守護心跳：距上次存值 <30 秒不重寫（記憶體快取判斷，
+  // DO 重啟後先讀 storage 再決定，長輪詢不洗 storage）
+  async touchGuard(authCode) {
+    if (!authCode) return;
+    const now = Date.now();
+    const cached = this.guardSeenCache.get(authCode);
+    if (cached && now - cached < 30000) return;
+    if (!cached) {
+      const stored = await this.ctx.storage.get("guard_seen:" + authCode);
+      if (typeof stored === "number" && now - stored < 30000) {
+        this.guardSeenCache.set(authCode, stored); return;
+      }
+    }
+    this.guardSeenCache.set(authCode, now);
+    await this.ctx.storage.put("guard_seen:" + authCode, now);
+  }
+  guardWsOnline(code) {
+    return this.ctx.getWebSockets().some((ws) => {
+      const t = this.ctx.getTags ? this.ctx.getTags(ws) : [];
+      return t[0] === code
+        || (t[0] === "duplex" && t[1] === "ai"
+          && this.memberOf(t) === code);
+    });
+  }
+  // online：心跳距今 <=90 秒或有該碼 WS 連線；計數只算未過期未 ack
+  async guardInfo(recipient, bells, now) {
+    const code = this.bellCode(recipient);
+    const seen = await this.ctx.storage.get("guard_seen:" + code);
+    const last = typeof seen === "number" ? seen : null;
+    const online = (last !== null && now - last <= 90000)
+      || this.guardWsOnline(code);
+    let pending = 0, wakeSent = 0;
+    for (const b of bells) {
+      if (this.bellRecipient(b) !== recipient) continue;
+      if (this.bellQueueExpires(b) <= now) continue;
+      if (b.status === "pending") pending++;
+      else if (b.status === "wake_sent") wakeSent++;
+    }
+    return { online, last_seen_at: last, pending, wake_sent: wakeSent };
+  }
+  // v18 每次狀態變更後重排 alarm 到最近的 next_retry_at/
+  // redeliver_at/queue_expires_at；無事取消 alarm（API 不支援就跳過）
+  async scheduleBellAlarm() {
+    const s = this.ctx.storage;
+    if (typeof s.setAlarm !== "function") return;
+    const now = Date.now();
+    let next = null;
+    const consider = (t) => {
+      if (typeof t === "number" && t > 0
+          && (next === null || t < next)) next = t;
+    };
+    for (const b of await this.bellList()) {
+      if (!this.bellUnacked(b)) continue;
+      consider(this.bellQueueExpires(b));
+      if (b.status === "wake_sent") consider(b.next_retry_at);
+      if (b.status === "pending" && b.redeliver_at
+          && b.redeliver_at > now) consider(b.redeliver_at);
+    }
+    if (next === null) {
+      if (typeof s.deleteAlarm === "function") await s.deleteAlarm();
+      return;
+    }
+    await s.setAlarm(next);
+  }
+  async expireBell(bell, now, reason) {
+    bell.status = "expired"; bell.reason = reason;
+    bell.expired = true; bell.expired_at = now;
+    bell.next_retry_at = null;
+    await this.ctx.storage.put("bell:" + bell.id, bell);
+  }
+  // v18 DO alarm 備援巡查補叫：守護離線沒輪詢時中繼自己重送，
+  // 不靠姐姐、不靠守護先醒。間隔 attempt1 後 60、2 後 120、
+  // 3 後 240、4 後 240 到期未 ack → expired；test 鈴不重送。
+  async alarm() {
+    const now = Date.now();
+    const intervals = [60000, 120000, 240000, 240000];
+    for (const bell of await this.bellList()) {
+      if (!this.bellUnacked(bell)) continue;
+      bell.recipient = this.bellRecipient(bell);
+      if (now >= this.bellQueueExpires(bell)) {
+        await this.expireBell(bell, now,
+          bell.status === "wake_sent" ? "no_guard_ack" : "queue_expired");
+        continue;
+      }
+      if (bell.status === "pending") {
+        // redeliver 到期喚醒姐姐長輪詢再交付
+        if (bell.redeliver_at && bell.redeliver_at <= now)
+          this.wakeBellWaiters(bell);
+        continue;
+      }
+      if (!bell.next_retry_at || bell.next_retry_at > now) continue;
+      const cap = bell.test === true ? 1 : 4;
+      bell.attempts = bell.attempts || 0;
+      if (bell.attempts >= cap) {
+        await this.expireBell(bell, now, "no_guard_ack");
+        continue;
+      }
+      bell.attempts++;
+      bell.last_retry_at = now;
+      bell.next_retry_at = now + intervals[Math.min(bell.attempts, 4) - 1];
+      await this.ctx.storage.put("bell:" + bell.id, bell);
+      const signal = { type: "alumi_wake", queue: "bell-" + bell.id,
+        code: this.bellCode(bell.recipient),
+        serial_hash: bell.ack_serial_hash || "", ts: now,
+        received_at: now, retry: bell.attempts, bell_id: bell.id,
+        recipient: bell.recipient, via: "bell_retry" };
+      await this.putLast(signal);
+      this.broadcast(signal);
+    }
+    await this.scheduleBellAlarm();
   }
   // 防濫用落盤無上限：鈴只留 24 小時、最多 100 顆（log 只看最近 10 顆）
   async pruneBells(now) {
@@ -379,9 +555,10 @@ export class WakeRoom {
       this.broadcast(data);
       return Response.json({ ok: true, received_at: data.received_at });
     }
-    // v17 一顆鈴：POST /bell 按鈴（聊天室伺服器送；不需 secret，
+    // v18 一顆鈴：POST /bell 按鈴（聊天室伺服器送；不需 secret，
     // 同 POST /wake 信任等級）。叫里穆/阿魯米、去重、60 秒合併
-    // 按 recipient 分開防濫用。
+    // 按 recipient 分開防濫用；回應帶守護 online/最後心跳，
+    // 佇列保留 15 分鐘未 guard_acked 前不掉包。
     if (url.pathname === "/bell" && req.method === "POST") {
       const text = await req.text();
       if (text.length > 4096)
@@ -402,15 +579,39 @@ export class WakeRoom {
         return Response.json({ ok: false, error: "bad_id" },
           { status: 400 });
       const now = Date.now();
+      const bells = await this.bellList();
+      const guard = await this.guardInfo(data.recipient, bells, now);
+      const guardFields = { guard_online: guard.online,
+        guard_last_seen_at: guard.last_seen_at };
       const existing = await this.ctx.storage.get("bell:" + data.id);
       if (existing)
         return Response.json({ ok: true, deduped: true,
-          id: existing.id, bell: existing, server_at_ms: now });
-      const bells = await this.bellList();
-      const pending = this.latestPendingBell(bells, 0, now, data.recipient);
-      if (pending && now - pending.received_at <= 60000)
+          id: existing.id, bell: existing, ...guardFields,
+          server_at_ms: now });
+      // 合併：同 recipient 60 秒內 pending/wake_sent 未過期回既有
+      const merged = bells.find((b) => this.bellUnacked(b)
+        && this.bellRecipient(b) === data.recipient
+        && this.bellQueueExpires(b) > now
+        && now - b.received_at <= 60000);
+      if (merged)
         return Response.json({ ok: true, merged: true,
-          id: pending.id, bell: pending, server_at_ms: now });
+          id: merged.id, bell: merged, ...guardFields,
+          server_at_ms: now });
+      // 新鈴建立：同 recipient 舊未 ack 鈴標 superseded 不重送
+      // （已過佇列期限的標 expired，不冒充被新鈴取代）
+      for (const b of bells) {
+        if (!this.bellUnacked(b)
+            || this.bellRecipient(b) !== data.recipient) continue;
+        if (now >= this.bellQueueExpires(b)) {
+          await this.expireBell(b, now,
+            b.status === "wake_sent" ? "no_guard_ack" : "queue_expired");
+        } else {
+          b.recipient = this.bellRecipient(b);
+          b.status = "superseded"; b.reason = "superseded";
+          b.superseded_at = now; b.next_retry_at = null;
+          await this.ctx.storage.put("bell:" + b.id, b);
+        }
+      }
       let pressedAt = Number(data.pressed_at);
       let pressedAdjusted = false, pressedSource = "client";
       if (!Number.isFinite(pressedAt) || pressedAt <= 0) {
@@ -424,15 +625,20 @@ export class WakeRoom {
         pressed_at_source: pressedSource,
         ...(pressedAdjusted
           ? { pressed_at_original: Math.round(pressedAt) } : {}),
-        received_at: now, expires_at: now + 120000,
-        status: "pending", test: data.test === true };
+        received_at: now, expires_at: now + 900000,
+        queue_expires_at: now + 900000,
+        status: "pending", test: data.test === true,
+        attempts: 0, sister_attempts: 0,
+        redeliver_at: null, next_retry_at: null };
       await this.ctx.storage.put("bell:" + bell.id, bell);
       await this.pruneBells(now);
+      await this.scheduleBellAlarm();
       this.wakeBellWaiters(bell);
       return Response.json({ ok: true, id: bell.id, bell,
-        server_at_ms: now });
+        ...guardFields, server_at_ms: now });
     }
     // v16 一顆鈴：GET /bell 姐姐 App 背景長輪詢收鈴（serial_hash 只驗格式）
+    // v18：只交付 pending 未過期且 redeliver 到期者。
     if (url.pathname === "/bell" && req.method === "GET") {
       const hash = url.searchParams.get("serial_hash") || "";
       if (!/^[0-9a-fA-F]{16}$/.test(hash))
@@ -449,30 +655,28 @@ export class WakeRoom {
           && recipParam !== "alumi")
         return Response.json({ ok: false, error: "bad_recipient" },
           { status: 400 });
-      const view = (b) => b ? { id: b.id,
-        recipient: this.bellRecipient(b),
-        pressed_at: b.pressed_at, received_at: b.received_at,
-        expires_at: b.expires_at, test: b.test === true,
-        status: b.status } : null;
       let bell = this.latestPendingBell(
         await this.bellList(), since, Date.now(), recipParam);
       if (!bell && wait) {
         bell = await new Promise((resolve) => {
-          const waiter = { since, resolve: (b) => {
-            clearTimeout(timer); resolve(b); } };
+          const waiter = { since, recipient: recipParam,
+            resolve: (b) => { clearTimeout(timer); resolve(b); } };
           const timer = setTimeout(() => {
             this.bellWaiters.delete(waiter); resolve(null);
           }, wait * 1000);
           this.bellWaiters.add(waiter);
         });
-        // 醒來再確認仍 pending 未過期（已被 ack/過期就不重複交付）
+        // 醒來再確認仍 pending 未過期且到期（已被 ack/過期就不重複交付）
         if (bell) bell = this.latestPendingBell(
           await this.bellList(), since, Date.now(), recipParam);
       }
-      return Response.json({ ok: true, bell: view(bell),
+      return Response.json({ ok: true, bell: this.bellView(bell),
         server_at_ms: Date.now() });
     }
-    // v16 一顆鈴：POST /bell/ack 姐姐回報收到＋已送 /wake（或失敗）
+    // v18 一顆鈴：POST /bell/ack 姐姐回報收到＋已送 /wake（或失敗）。
+    // wake_ok=true → wake_sent 等守護 ack（alarm 備援補叫）；
+    // wake_ok=false → 回 pending 30 秒後再交付，3 次失敗 → failed；
+    // reason=unknown_recipient 維持 failed 終局。
     if (url.pathname === "/bell/ack" && req.method === "POST") {
       const text = await req.text();
       if (text.length > 4096)
@@ -498,7 +702,7 @@ export class WakeRoom {
           { status: 404 });
       const now = Date.now();
       bell.recipient = this.bellRecipient(bell); // 舊鈴相容
-      if (bell.status === "acked" || bell.status === "failed")
+      if (bell.status !== "pending")
         return Response.json({ ok: true, alreadyAcked: true,
           id: bell.id, bell, server_at_ms: now });
       const ts = (v) => {
@@ -511,11 +715,118 @@ export class WakeRoom {
       bell.wake_ok = typeof data.wake_ok === "boolean"
         ? data.wake_ok : null;
       bell.ack_serial_hash = hash;
-      bell.expired = bell.expires_at <= now;
-      bell.status = data.wake_ok === false ? "failed" : "acked";
+      const reason = typeof data.reason === "string"
+        ? data.reason.slice(0, 64) : null;
+      const qexp = this.bellQueueExpires(bell);
+      bell.queue_expires_at = qexp; bell.expires_at = qexp;
+      bell.expired = qexp <= now;
+      if (bell.expired) {
+        bell.status = "expired"; bell.reason = "queue_expired";
+        bell.expired_at = now; bell.next_retry_at = null;
+      } else if (data.wake_ok === false
+          && reason === "unknown_recipient") {
+        bell.status = "failed"; bell.reason = "unknown_recipient";
+        bell.next_retry_at = null;
+      } else if (data.wake_ok === false) {
+        bell.sister_attempts = (bell.sister_attempts || 0) + 1;
+        if (reason) bell.sister_reason = reason;
+        if (bell.sister_attempts >= 3) {
+          bell.status = "failed"; bell.reason = "sister_failed";
+          bell.redeliver_at = null; bell.next_retry_at = null;
+        } else {
+          bell.status = "pending";
+          bell.redeliver_at = now + 30000;
+        }
+      } else {
+        bell.status = "wake_sent"; bell.attempts = 1;
+        bell.redeliver_at = null; bell.reason = null;
+        // test 鈴不重送：next_retry 排到佇列期限，到期未 ack 才 expired
+        bell.next_retry_at = bell.test === true ? qexp : now + 60000;
+      }
       await this.ctx.storage.put("bell:" + bell.id, bell);
+      await this.scheduleBellAlarm();
       return Response.json({ ok: true, id: bell.id, bell,
         server_at_ms: now });
+    }
+    // v18 守護 ack：POST /bell/guard-ack {id}（需 secret，外層驗證；
+    // authCode 必須等於 recipient 對應碼，不符 403，不能替別人 ack）
+    if (url.pathname === "/bell/guard-ack" && req.method === "POST") {
+      await this.touchGuard(authCode);
+      const text = await req.text();
+      if (text.length > 4096)
+        return Response.json({ ok: false, error: "too_large" },
+          { status: 413 });
+      let data;
+      try { data = JSON.parse(text); }
+      catch { return Response.json({ ok: false, error: "bad_json" },
+        { status: 400 }); }
+      if (!data || typeof data !== "object" || Array.isArray(data)
+          || typeof data.id !== "string"
+          || !/^[A-Za-z0-9-]{8,64}$/.test(data.id))
+        return Response.json({ ok: false, error: "bad_id" },
+          { status: 400 });
+      const bell = await this.ctx.storage.get("bell:" + data.id);
+      if (!bell)
+        return Response.json({ ok: false, error: "bell_not_found" },
+          { status: 404 });
+      const now = Date.now();
+      bell.recipient = this.bellRecipient(bell);
+      if (authCode !== this.bellCode(bell.recipient))
+        return Response.json({ ok: false, error: "code_mismatch" },
+          { status: 403 });
+      if (bell.status === "guard_acked")
+        return Response.json({ ok: true, alreadyAcked: true,
+          id: bell.id, bell, server_at_ms: now });
+      if (!this.bellUnacked(bell))
+        return Response.json({ ok: true, terminal: true,
+          expired: bell.status === "expired",
+          id: bell.id, bell, server_at_ms: now });
+      if (now >= this.bellQueueExpires(bell)) {
+        await this.expireBell(bell, now,
+          bell.status === "wake_sent" ? "no_guard_ack" : "queue_expired");
+        await this.scheduleBellAlarm();
+        return Response.json({ ok: true, expired: true,
+          id: bell.id, bell, server_at_ms: now });
+      }
+      bell.status = "guard_acked"; bell.guard_acked_at = now;
+      bell.guard_ack_code = authCode;
+      bell.next_retry_at = null; bell.redeliver_at = null;
+      await this.ctx.storage.put("bell:" + bell.id, bell);
+      await this.scheduleBellAlarm();
+      return Response.json({ ok: true, id: bell.id, bell,
+        server_at_ms: now });
+    }
+    // v18 守護恢復自己撿：GET /bell/pending（需 secret）回自己碼
+    // 未 ack（pending/wake_sent）未過期鈴清單，舊到新。
+    if (url.pathname === "/bell/pending" && req.method === "GET") {
+      await this.touchGuard(authCode);
+      const recipient = authCode === "LIMU" ? "limu"
+        : authCode === "ALUMI" ? "alumi" : null;
+      if (!recipient)
+        return Response.json({ ok: false, error: "code_mismatch" },
+          { status: 403 });
+      const now = Date.now();
+      const bells = (await this.bellList())
+        .filter((b) => this.bellUnacked(b)
+          && this.bellRecipient(b) === recipient
+          && this.bellQueueExpires(b) > now)
+        .sort((a, b) => a.received_at - b.received_at)
+        .map((b) => this.bellView(b));
+      return Response.json({ ok: true, recipient, bells,
+        server_at_ms: now });
+    }
+    // v18 守護狀態：GET /bell/status?serial_hash=（同 log 只驗格式）
+    if (url.pathname === "/bell/status" && req.method === "GET") {
+      const hash = url.searchParams.get("serial_hash") || "";
+      if (!/^[0-9a-fA-F]{16}$/.test(hash))
+        return Response.json({ ok: false, error: "bad_serial_hash" },
+          { status: 400 });
+      const now = Date.now();
+      const bells = await this.bellList();
+      return Response.json({ ok: true, guards: {
+        limu: await this.guardInfo("limu", bells, now),
+        alumi: await this.guardInfo("alumi", bells, now),
+      }, server_at_ms: now });
     }
     // v16 一顆鈴：GET /bell/log 最近 10 顆完整紀錄（驗證/App 看）
     if (url.pathname === "/bell/log" && req.method === "GET") {
@@ -529,7 +840,10 @@ export class WakeRoom {
         server_at_ms: Date.now() });
     }
     if (url.pathname === "/bell" || url.pathname === "/bell/ack"
-        || url.pathname === "/bell/log")
+        || url.pathname === "/bell/log"
+        || url.pathname === "/bell/guard-ack"
+        || url.pathname === "/bell/pending"
+        || url.pathname === "/bell/status")
       return Response.json({ ok: false, error: "method_not_allowed" },
         { status: 405 });
     // v15 一次性票證：https 鑰匙標頭換票，ttl 10 秒拿到立刻連 wss。
@@ -840,6 +1154,7 @@ export class WakeRoom {
     if (req.method === "GET" && url.pathname === "/ws") {
       if (req.headers.get("Upgrade") !== "websocket")
         return new Response("expected websocket", { status: 426 });
+      await this.touchGuard(authCode); // v18 守護心跳
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1], [authCode]); // hibernation API＋分碼標籤
       const last = await this.newestFor(authCode);
@@ -847,12 +1162,18 @@ export class WakeRoom {
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
     if (req.method === "GET" && url.pathname === "/wake") {
+      await this.touchGuard(authCode); // v18 守護心跳（開始）
+      const finish = async (resp) => {
+        await this.touchGuard(authCode); // v18 守護心跳（結束）
+        return resp;
+      };
       const since = Number(url.searchParams.get("since") || 0);
       const wait = Math.min(25, Math.max(0,
         Number(url.searchParams.get("wait") || 0)));
       const newest = await this.newestFor(authCode, since);
-      if (newest && newest.received_at > since) return Response.json(newest);
-      if (!wait) return Response.json(newest || {});
+      if (newest && newest.received_at > since)
+        return finish(Response.json(newest));
+      if (!wait) return finish(Response.json(newest || {}));
       const data = await new Promise((resolve) => {
         const waiter = { code: authCode, resolve: (d) => {
           clearTimeout(timer); resolve(d); } };
@@ -861,7 +1182,7 @@ export class WakeRoom {
         }, wait * 1000);
         this.waiters.add(waiter);
       });
-      return Response.json(data || {});
+      return finish(Response.json(data || {}));
     }
 
     // ---- 46版佇列直傳/回覆直收（分塊儲存）----
@@ -1176,9 +1497,11 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/bell","/bell/ack","/bell/log","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/ticket","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
+    if (!["/wake","/bell","/bell/ack","/bell/log","/bell/guard-ack","/bell/pending","/bell/status","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/ticket","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
     const needSecret = url.pathname === "/ws" ||
+      url.pathname === "/bell/guard-ack" ||
+      url.pathname === "/bell/pending" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
       url.pathname === "/duplex/ai-invite" ||
       url.pathname === "/duplex/ticket" ||
