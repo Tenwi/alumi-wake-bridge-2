@@ -544,6 +544,70 @@ export class WakeRoom {
   async fetch(req) {
     let authCode = req.headers.get("X-Alumi-Auth-Code") || "CLAUDE-3";
     const url = new URL(req.url);
+    // v21 RoomLog：一本帳。姐姐 App 與群組聊天室共用事件日誌。
+    // POST /room/events {clientId,authorId,type,payload,replyToSeq,mentions}
+    //   clientId 冪等、伺服器配 seq；GET /room/events?since=<seq> 補拉；
+    // POST /room/read {userId,seq} 已讀只進不退；GET /room/status 總覽。
+    // 全部需分碼鑰匙（標頭 X-Alumi-Secret）。決議事件暫拒：
+    // 使用者身份驗證未接前，AI 鑰匙不能冒充使用者標決議。
+    if (url.pathname === "/room/events" && req.method === "POST") {
+      const text = await req.text();
+      if (text.length > 16384)
+        return Response.json({ ok: false, error: "too_large" }, { status: 413 });
+      let data;
+      try { data = JSON.parse(text); }
+      catch { return Response.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+      const allowed = ["message","reaction","pin","unpin","task","call","sticker","voice"];
+      if (!data || !data.clientId || !data.authorId || !allowed.includes(data.type))
+        return Response.json({ ok: false, error: "bad_event" }, { status: 400 });
+      const dupSeq = await this.ctx.storage.get("room:client:" + data.clientId);
+      if (dupSeq) {
+        const dup = await this.ctx.storage.get("room:ev:" + dupSeq);
+        return Response.json({ ok: true, duplicate: true, event: dup });
+      }
+      const seq = ((await this.ctx.storage.get("room:seq")) || 0) + 1;
+      const event = { seq, clientId: String(data.clientId).slice(0, 128),
+        authorId: String(data.authorId).slice(0, 64), type: data.type,
+        payload: data.payload || {}, replyToSeq: data.replyToSeq || null,
+        mentions: Array.isArray(data.mentions) ? data.mentions.slice(0, 20) : [],
+        viaCode: authCode, at: Date.now() };
+      await this.ctx.storage.put("room:ev:" + seq, event);
+      await this.ctx.storage.put("room:client:" + event.clientId, seq);
+      await this.ctx.storage.put("room:seq", seq);
+      this.broadcast({ type: "room_event", code: "GROUP-ALL", event,
+        received_at: event.at });
+      return Response.json({ ok: true, duplicate: false, event });
+    }
+    if (url.pathname === "/room/events" && req.method === "GET") {
+      const since = Math.max(0, Number(url.searchParams.get("since") || 0));
+      const limit = Math.min(200, Math.max(1,
+        Number(url.searchParams.get("limit") || 200)));
+      const lastSeq = (await this.ctx.storage.get("room:seq")) || 0;
+      const events = [];
+      for (let s = since + 1; s <= lastSeq && events.length < limit; s++) {
+        const ev = await this.ctx.storage.get("room:ev:" + s);
+        if (ev) events.push(ev);
+      }
+      return Response.json({ ok: true, events, lastSeq,
+        hasMore: lastSeq > since + events.length });
+    }
+    if (url.pathname === "/room/read" && req.method === "POST") {
+      let data;
+      try { data = JSON.parse(await req.text()); }
+      catch { return Response.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+      if (!data || !data.userId || !Number.isFinite(data.seq))
+        return Response.json({ ok: false, error: "bad_read" }, { status: 400 });
+      const lastSeq = (await this.ctx.storage.get("room:seq")) || 0;
+      const cur = (await this.ctx.storage.get("room:read:" + data.userId)) || 0;
+      const next = Math.max(cur, Math.min(data.seq, lastSeq));
+      await this.ctx.storage.put("room:read:" + data.userId, next);
+      return Response.json({ ok: true, userId: data.userId, readSeq: next,
+        unread: lastSeq - next });
+    }
+    if (url.pathname === "/room/status" && req.method === "GET") {
+      const lastSeq = (await this.ctx.storage.get("room:seq")) || 0;
+      return Response.json({ ok: true, version: "v21-roomlog", lastSeq });
+    }
     if (req.method === "POST" && url.pathname === "/wake") {
       let data;
       try { data = JSON.parse(await req.text()); }
@@ -1507,9 +1571,10 @@ export class WakeRoom {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!["/wake","/bell","/bell/ack","/bell/log","/bell/guard-ack","/bell/pending","/bell/status","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/ticket","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json"].includes(url.pathname))
+    if (!["/wake","/bell","/bell/ack","/bell/log","/bell/guard-ack","/bell/pending","/bell/status","/ws","/duplex","/duplex/invite","/duplex/ai-invite","/duplex/ticket","/duplex/decline","/duplex/https/join","/duplex/https/poll","/duplex/https/send","/duplex/https/leave","/ack","/queue","/queue/list","/reply","/reply/list","/call","/codes","/update.json","/room/events","/room/read","/room/status"].includes(url.pathname))
       return new Response("alumi wake bridge ok", { status: 200 });
-    const needSecret = url.pathname === "/ws" ||
+    const needSecret = url.pathname.startsWith("/room/") ||
+      url.pathname === "/ws" ||
       url.pathname === "/bell/guard-ack" ||
       url.pathname === "/bell/pending" ||
       url.pathname === "/call" || url.pathname === "/codes" ||
