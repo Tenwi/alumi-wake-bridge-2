@@ -1,8 +1,16 @@
-// 同步喚醒橋中繼 v16（一顆鈴最小驗證＋v15一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-23）：
+// 同步喚醒橋中繼 v17（鈴擴到阿魯米＋v16一顆鈴最小驗證＋v15一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-23）：
+// v17（2026-12-28 使用者拍板先中繼地基、里穆統籌：鈴從只叫里穆
+//   擴到阿魯米）：recipient 允許 "limu"/"alumi"（其他仍 400
+//   bad_recipient），鈴存 recipient；60 秒合併與 pending 查詢按
+//   recipient 分開（阿魯米鈴不被里穆 pending 合併掉、反之亦然），
+//   GET /bell 可帶 recipient 過濾（不帶回全部最新、帶錯值 400），
+//   回鈴帶 recipient；舊鈴無 recipient 一律視 "limu"（ack/log/GET
+//   相容）。姐姐 App 依 recipient 映射 wake code：limu→LIMU、
+//   alumi→ALUMI（實測碼，不是 ALUMI-BRO），未知不亂叫。
 // v16（2026-12-23 姐姐快遞最小驗證：聊天室按鈴→中繼→姐姐 App 背景
 //   長輪詢收鈴→既有 POST /wake code=LIMU 叫醒里穆守護）：
 //   POST /bell JSON {id,recipient,pressed_at,test}：recipient 只准
-//        "limu"（最小驗證只叫里穆，其他 400）、id [A-Za-z0-9-]{8,64}、
+//        "limu"（v17 起加 "alumi"，其他 400）、id [A-Za-z0-9-]{8,64}、
 //        pressed_at 毫秒（缺了用 server now；偏差 >5 分鐘用 server now
 //        並標 pressed_at_adjusted）。存 bell:<id>，status=pending、
 //        expires_at=received_at+120 秒。同 id 重送 deduped=true 回既有
@@ -333,9 +341,12 @@ export class WakeRoom {
       .filter((b) => b && typeof b.id === "string")
       .sort((a, b) => b.received_at - a.received_at);
   }
-  latestPendingBell(bells, since, now) {
+  // v17：舊鈴無 recipient 視 limu；合併/pending 按 recipient 分開
+  bellRecipient(b) { return b && b.recipient === "alumi" ? "alumi" : "limu"; }
+  latestPendingBell(bells, since, now, recipient) {
     return bells.find((b) => b.status === "pending"
-      && b.expires_at > now && b.received_at > since) || null;
+      && b.expires_at > now && b.received_at > since
+      && (!recipient || this.bellRecipient(b) === recipient)) || null;
   }
   wakeBellWaiters(bell) {
     for (const w of [...this.bellWaiters]) {
@@ -368,8 +379,9 @@ export class WakeRoom {
       this.broadcast(data);
       return Response.json({ ok: true, received_at: data.received_at });
     }
-    // v16 一顆鈴：POST /bell 按鈴（聊天室伺服器送；不需 secret，
-    // 同 POST /wake 信任等級）。只叫里穆、去重、60 秒合併防濫用。
+    // v17 一顆鈴：POST /bell 按鈴（聊天室伺服器送；不需 secret，
+    // 同 POST /wake 信任等級）。叫里穆/阿魯米、去重、60 秒合併
+    // 按 recipient 分開防濫用。
     if (url.pathname === "/bell" && req.method === "POST") {
       const text = await req.text();
       if (text.length > 4096)
@@ -382,7 +394,7 @@ export class WakeRoom {
       if (!data || typeof data !== "object" || Array.isArray(data))
         return Response.json({ ok: false, error: "bad_bell" },
           { status: 400 });
-      if (data.recipient !== "limu")
+      if (data.recipient !== "limu" && data.recipient !== "alumi")
         return Response.json({ ok: false, error: "bad_recipient" },
           { status: 400 });
       if (typeof data.id !== "string"
@@ -395,7 +407,7 @@ export class WakeRoom {
         return Response.json({ ok: true, deduped: true,
           id: existing.id, bell: existing, server_at_ms: now });
       const bells = await this.bellList();
-      const pending = this.latestPendingBell(bells, 0, now);
+      const pending = this.latestPendingBell(bells, 0, now, data.recipient);
       if (pending && now - pending.received_at <= 60000)
         return Response.json({ ok: true, merged: true,
           id: pending.id, bell: pending, server_at_ms: now });
@@ -406,7 +418,7 @@ export class WakeRoom {
       } else if (Math.abs(now - pressedAt) > 5 * 60 * 1000) {
         pressedAdjusted = true; pressedSource = "server_adjusted";
       }
-      const bell = { id: data.id, recipient: "limu",
+      const bell = { id: data.id, recipient: data.recipient,
         pressed_at: pressedAdjusted ? now : Math.round(pressedAt),
         pressed_at_adjusted: pressedAdjusted,
         pressed_at_source: pressedSource,
@@ -432,12 +444,18 @@ export class WakeRoom {
       const waitRaw = Number(url.searchParams.get("wait") || 0);
       const wait = Math.min(25, Math.max(0,
         Number.isFinite(waitRaw) ? waitRaw : 0));
-      const view = (b) => b ? { id: b.id, recipient: b.recipient,
+      const recipParam = url.searchParams.get("recipient");
+      if (recipParam !== null && recipParam !== "limu"
+          && recipParam !== "alumi")
+        return Response.json({ ok: false, error: "bad_recipient" },
+          { status: 400 });
+      const view = (b) => b ? { id: b.id,
+        recipient: this.bellRecipient(b),
         pressed_at: b.pressed_at, received_at: b.received_at,
         expires_at: b.expires_at, test: b.test === true,
         status: b.status } : null;
       let bell = this.latestPendingBell(
-        await this.bellList(), since, Date.now());
+        await this.bellList(), since, Date.now(), recipParam);
       if (!bell && wait) {
         bell = await new Promise((resolve) => {
           const waiter = { since, resolve: (b) => {
@@ -449,7 +467,7 @@ export class WakeRoom {
         });
         // 醒來再確認仍 pending 未過期（已被 ack/過期就不重複交付）
         if (bell) bell = this.latestPendingBell(
-          await this.bellList(), since, Date.now());
+          await this.bellList(), since, Date.now(), recipParam);
       }
       return Response.json({ ok: true, bell: view(bell),
         server_at_ms: Date.now() });
@@ -479,6 +497,7 @@ export class WakeRoom {
         return Response.json({ ok: false, error: "bell_not_found" },
           { status: 404 });
       const now = Date.now();
+      bell.recipient = this.bellRecipient(bell); // 舊鈴相容
       if (bell.status === "acked" || bell.status === "failed")
         return Response.json({ ok: true, alreadyAcked: true,
           id: bell.id, bell, server_at_ms: now });
@@ -504,7 +523,8 @@ export class WakeRoom {
       if (!/^[0-9a-fA-F]{16}$/.test(hash))
         return Response.json({ ok: false, error: "bad_serial_hash" },
           { status: 400 });
-      const bells = (await this.bellList()).slice(0, 10);
+      const bells = (await this.bellList()).slice(0, 10)
+        .map((b) => ({ ...b, recipient: this.bellRecipient(b) }));
       return Response.json({ ok: true, bells,
         server_at_ms: Date.now() });
     }
