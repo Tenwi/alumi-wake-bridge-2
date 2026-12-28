@@ -1,4 +1,4 @@
-// 同步喚醒橋中繼 v18（鈴備援：守護 ack＋alarm 補叫＋心跳＋v17鈴擴到阿魯米＋v16一顆鈴最小驗證＋v15一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-23）：
+// 同步喚醒橋中繼 v19（鈴備援時間壓最短：離線35秒/重送15/30/60/120/redeliver10秒/合併20秒/心跳節流10秒；v18鈴備援：守護 ack＋alarm 補叫＋心跳＋v17鈴擴到阿魯米＋v16一顆鈴最小驗證＋v15一次性票證wss＋v14 https雙向通道＋v13邀請專屬保存＋v12邀請廣播＋v11線上更新清單＋v10群組雙向通話＋v9雙向來電＋v8 AI互打＋v7雙向＋v6分碼，2026-12-23）：
 // v18（2026-12-28 鈴備援；背景：阿魯米鈴姐姐 1.3 秒收鈴 0.3 秒送
 //   wake code=ALUMI、守護認 bell/ALUMI 通，斷在 peer worker 連線
 //   中斷沒輪詢、恢復才撿積壓，wake 只存 last:<code> 最新一包、
@@ -7,14 +7,14 @@
 //   failed/expired/superseded 終局。佇列保留 queue_expires_at=
 //   received_at+15 分鐘（expires_at 同值相容舊欄位），未
 //   guard_acked 前保留不掉包。姐姐 /bell/ack wake_ok=true →
-//   wake_sent、attempts=1、next_retry_at=now+60 秒排 DO alarm；
+//   wake_sent、attempts=1、next_retry_at=now+15 秒排 DO alarm；
 //   wake_ok=false → 回 pending、sister_attempts++、
-//   redeliver_at=now+30 秒到期才再交付（redeliver_at>since 也算
+//   redeliver_at=now+10 秒到期才再交付（redeliver_at>since 也算
 //   新交付），sister_attempts>=3 → failed；reason=
 //   unknown_recipient 的 ack failed 維持終局。DO alarm() 備援
 //   巡查：wake_sent 到期未 ack 重送叫醒（putLast+broadcast，
-//   格式同姐姐＋retry/bell_id/recipient），間隔依序 60/120/240
-//   秒、attempts 上限 4，4 後 240 秒到期未 ack → expired
+//   格式同姐姐＋retry/bell_id/recipient），間隔依序 15/30/60/120
+//   秒、attempts 上限 4，4 後 120 秒到期未 ack → expired
 //   reason=no_guard_ack；pending 過佇列期限 → expired；
 //   test:true 鈴不重送（attempts 上限 1）。守護端點（需 secret，
 //   authCode 必須等於 recipient 對應碼 limu→LIMU、alumi→ALUMI，
@@ -22,10 +22,10 @@
 //   alreadyAcked、過期回 expired 不復活）；GET /bell/pending 回
 //   自己碼未 ack 未過期鈴，守護恢復自己撿。守護心跳：GET /wake
 //   開始與結束、GET /ws、guard 端點更新 guard_seen:<authCode>
-//   （30 秒節流），online=心跳距今<=90 秒或有該碼 WS 連線；
+//   （10 秒節流），online=心跳距今<=35 秒（守護長輪詢25秒+10秒容忍，再短誤判離線）或有該碼 WS 連線；
 //   POST /bell 回應加 guard_online/guard_last_seen_at；
 //   GET /bell/status?serial_hash= 回兩守護 online/last_seen/
-//   pending/wake_sent 計數。同 id deduped、同 recipient 60 秒內
+//   pending/wake_sent 計數。同 id deduped、同 recipient 20 秒內
 //   pending/wake_sent 合併 merged 保留；新鈴建立時同 recipient
 //   舊未 ack 鈴標 superseded 不重送。GET /bell 只交付 pending
 //   未過期且 redeliver 到期者，view 加 attempts/
@@ -33,7 +33,7 @@
 //   既有路徑與里穆通路格式不動、不寫死鑰匙。
 // v17（2026-12-28 使用者拍板先中繼地基、里穆統籌：鈴從只叫里穆
 //   擴到阿魯米）：recipient 允許 "limu"/"alumi"（其他仍 400
-//   bad_recipient），鈴存 recipient；60 秒合併與 pending 查詢按
+//   bad_recipient），鈴存 recipient；20 秒合併與 pending 查詢按
 //   recipient 分開（阿魯米鈴不被里穆 pending 合併掉、反之亦然），
 //   GET /bell 可帶 recipient 過濾（不帶回全部最新、帶錯值 400），
 //   回鈴帶 recipient；舊鈴無 recipient 一律視 "limu"（ack/log/GET
@@ -419,16 +419,16 @@ export class WakeRoom {
       redeliver_at: b.redeliver_at || null,
       next_retry_at: b.next_retry_at || null };
   }
-  // v18 守護心跳：距上次存值 <30 秒不重寫（記憶體快取判斷，
+  // v18 守護心跳：距上次存值 <10 秒不重寫（記憶體快取判斷，
   // DO 重啟後先讀 storage 再決定，長輪詢不洗 storage）
   async touchGuard(authCode) {
     if (!authCode) return;
     const now = Date.now();
     const cached = this.guardSeenCache.get(authCode);
-    if (cached && now - cached < 30000) return;
+    if (cached && now - cached < 10000) return;
     if (!cached) {
       const stored = await this.ctx.storage.get("guard_seen:" + authCode);
-      if (typeof stored === "number" && now - stored < 30000) {
+      if (typeof stored === "number" && now - stored < 10000) {
         this.guardSeenCache.set(authCode, stored); return;
       }
     }
@@ -443,12 +443,12 @@ export class WakeRoom {
           && this.memberOf(t) === code);
     });
   }
-  // online：心跳距今 <=90 秒或有該碼 WS 連線；計數只算未過期未 ack
+  // online：心跳距今 <=35 秒或有該碼 WS 連線；計數只算未過期未 ack
   async guardInfo(recipient, bells, now) {
     const code = this.bellCode(recipient);
     const seen = await this.ctx.storage.get("guard_seen:" + code);
     const last = typeof seen === "number" ? seen : null;
-    const online = (last !== null && now - last <= 90000)
+    const online = (last !== null && now - last <= 35000)
       || this.guardWsOnline(code);
     let pending = 0, wakeSent = 0;
     for (const b of bells) {
@@ -490,11 +490,11 @@ export class WakeRoom {
     await this.ctx.storage.put("bell:" + bell.id, bell);
   }
   // v18 DO alarm 備援巡查補叫：守護離線沒輪詢時中繼自己重送，
-  // 不靠姐姐、不靠守護先醒。間隔 attempt1 後 60、2 後 120、
-  // 3 後 240、4 後 240 到期未 ack → expired；test 鈴不重送。
+  // 不靠姐姐、不靠守護先醒。間隔 attempt1 後 15、2 後 30、
+  // 3 後 60、4 後 120 到期未 ack → expired；test 鈴不重送。
   async alarm() {
     const now = Date.now();
-    const intervals = [60000, 120000, 240000, 240000];
+    const intervals = [15000, 30000, 60000, 120000];
     for (const bell of await this.bellList()) {
       if (!this.bellUnacked(bell)) continue;
       bell.recipient = this.bellRecipient(bell);
@@ -588,11 +588,11 @@ export class WakeRoom {
         return Response.json({ ok: true, deduped: true,
           id: existing.id, bell: existing, ...guardFields,
           server_at_ms: now });
-      // 合併：同 recipient 60 秒內 pending/wake_sent 未過期回既有
+      // 合併：同 recipient 20 秒內 pending/wake_sent 未過期回既有
       const merged = bells.find((b) => this.bellUnacked(b)
         && this.bellRecipient(b) === data.recipient
         && this.bellQueueExpires(b) > now
-        && now - b.received_at <= 60000);
+        && now - b.received_at <= 20000);
       if (merged)
         return Response.json({ ok: true, merged: true,
           id: merged.id, bell: merged, ...guardFields,
@@ -735,13 +735,13 @@ export class WakeRoom {
           bell.redeliver_at = null; bell.next_retry_at = null;
         } else {
           bell.status = "pending";
-          bell.redeliver_at = now + 30000;
+          bell.redeliver_at = now + 10000;
         }
       } else {
         bell.status = "wake_sent"; bell.attempts = 1;
         bell.redeliver_at = null; bell.reason = null;
         // test 鈴不重送：next_retry 排到佇列期限，到期未 ack 才 expired
-        bell.next_retry_at = bell.test === true ? qexp : now + 60000;
+        bell.next_retry_at = bell.test === true ? qexp : now + 15000;
       }
       await this.ctx.storage.put("bell:" + bell.id, bell);
       await this.scheduleBellAlarm();
