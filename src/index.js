@@ -419,6 +419,21 @@ export class WakeRoom {
       redeliver_at: b.redeliver_at || null,
       next_retry_at: b.next_retry_at || null };
   }
+  // v22：自己碼未 ack 未過期鈴（同 GET /bell/pending 判定），
+  // 供 GET /wake?pending=1 合併回應，守護每圈只打 1 次請求。
+  async pendingBellsFor(authCode) {
+    const recipient = authCode === "LIMU" ? "limu"
+      : authCode === "ALUMI" ? "alumi"
+      : authCode === "CLAUDE-3" ? "xiaohei" : null;
+    if (!recipient) return [];
+    const now = Date.now();
+    return (await this.bellList())
+      .filter((b) => this.bellUnacked(b)
+        && this.bellRecipient(b) === recipient
+        && this.bellQueueExpires(b) > now)
+      .sort((a, b) => a.received_at - b.received_at)
+      .map((b) => this.bellView(b));
+  }
   // v18 守護心跳：距上次存值 <10 秒不重寫（記憶體快取判斷，
   // DO 重啟後先讀 storage 再決定，長輪詢不洗 storage）
   async touchGuard(authCode) {
@@ -606,7 +621,7 @@ export class WakeRoom {
     }
     if (url.pathname === "/room/status" && req.method === "GET") {
       const lastSeq = (await this.ctx.storage.get("room:seq")) || 0;
-      return Response.json({ ok: true, version: "v21-roomlog", lastSeq });
+      return Response.json({ ok: true, version: "v22-wake-pending", lastSeq });
     }
     if (req.method === "POST" && url.pathname === "/wake") {
       let data;
@@ -1244,10 +1259,26 @@ export class WakeRoom {
       const since = Number(url.searchParams.get("since") || 0);
       const wait = Math.min(25, Math.max(0,
         Number(url.searchParams.get("wait") || 0)));
+      // v22 opt-in：pending=1 才合併未 ack 鈴清單；舊守護不帶此
+      // 參數行為完全不變（不會因 pending 立刻回造成忙碌空轉）。
+      const wantPending = url.searchParams.get("pending") === "1";
+      const withPending = async (obj) => wantPending
+        ? { ...obj, pending_bells: await this.pendingBellsFor(authCode) }
+        : obj;
       const newest = await this.newestFor(authCode, since);
       if (newest && newest.received_at > since)
-        return finish(Response.json(newest));
-      if (!wait) return finish(Response.json(newest || {}));
+        return finish(Response.json(await withPending(newest)));
+      if (wantPending) {
+        // 備援自撿不晚 25 秒：已有未 ack 鈴（主訊號被蓋/LAST 已
+        // 推進/守護離線回來）立刻回，不進長輪詢等待。
+        const pending = await this.pendingBellsFor(authCode);
+        if (pending.length)
+          return finish(Response.json({ type: "bell_pending",
+            received_at: pending[0].received_at,
+            pending_bells: pending, server_at_ms: Date.now() }));
+      }
+      if (!wait)
+        return finish(Response.json(await withPending(newest || {})));
       const data = await new Promise((resolve) => {
         const waiter = { code: authCode, resolve: (d) => {
           clearTimeout(timer); resolve(d); } };
@@ -1256,7 +1287,9 @@ export class WakeRoom {
         }, wait * 1000);
         this.waiters.add(waiter);
       });
-      return finish(Response.json(data || {}));
+      // 等待期間建鈴/重送本來就 broadcast 喚醒 waiter；回應再附
+      // 最新 pending 清單，守護不用再打 /bell/pending。
+      return finish(Response.json(await withPending(data || {})));
     }
 
     // ---- 46版佇列直傳/回覆直收（分塊儲存）----
