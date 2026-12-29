@@ -1568,6 +1568,25 @@ export class WakeRoom {
   }
 }
 
+// 里穆鑰匙雜湊輪換：WAKE_SECRET_LIMU_SHA256 存 SHA-256 hex，
+// 收到鑰匙先雜湊再 timing-safe 比對；舊 WAKE_SECRET_LIMU 暫留回退。
+function timingSafeEqual(a, b) {
+  const ea = new TextEncoder().encode(String(a));
+  const eb = new TextEncoder().encode(String(b));
+  let diff = ea.length ^ eb.length;
+  const len = Math.max(ea.length, eb.length);
+  for (let i = 0; i < len; i++)
+    diff |= (ea[i % Math.max(1, ea.length)] || 0)
+      ^ (eb[i % Math.max(1, eb.length)] || 0);
+  return diff === 0 && ea.length === eb.length;
+}
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -1598,12 +1617,21 @@ export default {
       // 每碼一把鑰匙：WAKE_SECRET=CLAUDE-3、WAKE_SECRET_<碼>=該碼
       const keys = { "CLAUDE-3": env.WAKE_SECRET };
       for (const k of Object.keys(env))
-        if (k.startsWith("WAKE_SECRET_") && env[k])
+        if (k.startsWith("WAKE_SECRET_") && env[k]
+            && k !== "WAKE_SECRET_LIMU_SHA256")
           keys[k.slice(12).replace(/_/g, "-")] = env[k];
       configuredCodes = Object.entries(keys)
         .filter(([, key]) => !!key).map(([code]) => code);
+      const limuHash = typeof env.WAKE_SECRET_LIMU_SHA256 === "string"
+        ? env.WAKE_SECRET_LIMU_SHA256.trim().toLowerCase() : "";
+      const limuHashValid = /^[0-9a-f]{64}$/.test(limuHash);
+      if (limuHashValid && !configuredCodes.includes("LIMU"))
+        configuredCodes.push("LIMU");
       for (const [code, key] of Object.entries(keys))
-        if (key && secret === key) authCode = code;
+        if (key && secret && timingSafeEqual(secret, key)) authCode = code;
+      if (!authCode && secret && limuHashValid
+          && timingSafeEqual(await sha256Hex(secret), limuHash))
+        authCode = "LIMU";
       if (!authCode) return new Response("unauthorized", { status: 401 });
     }
     const id = env.WAKE_ROOM.idFromName("main");

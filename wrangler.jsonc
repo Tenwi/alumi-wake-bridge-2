@@ -4,6 +4,7 @@
   "name": "alumi-wake-bridge",
   "main": "src/index.js",
   "compatibility_date": "2026-12-20",
+  "vars": { "WAKE_SECRET_LIMU_SHA256": "e970b2cf6ea8c3c50e94dee3f652233bbf0d54f934322c941bb1d36a997314f0" },
   "durable_objects": {
     "bindings": [
       { "name": "WAKE_ROOM", "class_name": "WakeRoom" }
